@@ -11,7 +11,7 @@
 #define SHM_LAYOUT_MAGIC 0x4d545348U /* MTSH */
 #define SHM_LAYOUT_VERSION 4U
 
-// 资源使用情况结构
+
 typedef struct {
     int qp_count;
     int mr_count;                 /* committed + in-flight MR charges */
@@ -53,7 +53,7 @@ typedef struct {
     uint64_t generation;
 } global_state_t;
 
-// 共享内存数据结构
+
 typedef struct {
     uint32_t magic;
     uint32_t layout_version;
@@ -65,7 +65,6 @@ typedef struct {
     uint64_t last_update_time;
 } shared_memory_data_t;
 
-// 共享内存操作函数声明
 
 int shm_init(void);
 int shm_destroy(void);

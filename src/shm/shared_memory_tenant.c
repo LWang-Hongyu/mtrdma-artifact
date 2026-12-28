@@ -14,10 +14,10 @@
 #include <signal.h>
 #include "shared_memory_tenant.h"
 
-// 共享内存大小
+
 #define TENANT_SHM_SIZE (sizeof(tenant_shared_memory_t))
 
-// 全局共享内存指针
+
 static tenant_shared_memory_t *g_tenant_shm = NULL;
 static int g_tenant_shm_fd = -1;
 static tenant_policy_table_t *g_tenant_policy = NULL;
@@ -354,12 +354,12 @@ int tenant_policy_migrate_legacy(void) {
     return 0;
 }
 
-// 初始化租户共享内存
+
 int tenant_shm_init(void) {
     if (g_tenant_shm != NULL) {
-        return 0; // 已经初始化
+        return 0;
     }
-    
+
     // Root owns control of object metadata; usage remains deliberately writable
     // by enrolled tenants under the configured deployment boundary.
     g_tenant_shm_fd = shm_open(tenant_shm_name(), O_CREAT | O_RDWR, 0666);
@@ -375,16 +375,16 @@ int tenant_shm_init(void) {
         g_tenant_shm_fd = -1;
         return -1;
     }
-    
-    // 设置共享内存大小
+
+
     if (ftruncate(g_tenant_shm_fd, TENANT_SHM_SIZE) < 0) {
         perror("[TENANT_SHM] ftruncate failed");
         close(g_tenant_shm_fd);
         g_tenant_shm_fd = -1;
         return -1;
     }
-    
-    // 映射共享内存
+
+
     g_tenant_shm = mmap(NULL, TENANT_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, g_tenant_shm_fd, 0);
     if (g_tenant_shm == MAP_FAILED) {
         perror("[TENANT_SHM] mmap failed");
@@ -401,11 +401,11 @@ int tenant_shm_init(void) {
         g_tenant_shm_fd = -1;
         return -1;
     }
-    
-    // 初始化共享内存（如果是新创建的）
+
+
     struct stat shm_stat;
     if (fstat(g_tenant_shm_fd, &shm_stat) == 0 && shm_stat.st_size == TENANT_SHM_SIZE) {
-        // 检查布局版本；旧布局（使用裸 int 全局锁）在初始化锁内一次性重建。
+
         if (flock(g_tenant_shm_fd, LOCK_EX)) abort();
         if (__atomic_load_n(&g_tenant_shm->layout_magic, __ATOMIC_ACQUIRE) != TENANT_SHM_LAYOUT_MAGIC ||
             __atomic_load_n(&g_tenant_shm->layout_version, __ATOMIC_ACQUIRE) != TENANT_SHM_LAYOUT_VERSION) {
@@ -422,28 +422,28 @@ int tenant_shm_init(void) {
             __atomic_store_n(&g_tenant_shm->layout_magic, TENANT_SHM_LAYOUT_MAGIC, __ATOMIC_RELEASE);
             __atomic_store_n(&g_tenant_shm->version, 1, __ATOMIC_RELEASE);
             g_tenant_shm->last_update_time = time(NULL);
-            fprintf(stderr, "[TENANT_SHM] 初始化新的租户共享内存 layout_v%u\n", TENANT_SHM_LAYOUT_VERSION);
+            fprintf(stderr, "[TENANT_SHM] Initialized new tenant shared memory layout_v%u\n", TENANT_SHM_LAYOUT_VERSION);
         } else {
-            fprintf(stderr, "[TENANT_SHM] 连接到现有的租户共享内存 (version=%lu)\n", 
+            fprintf(stderr, "[TENANT_SHM] Attached to existing tenant shared memory (version=%lu)\n",
                     g_tenant_shm->version);
         }
         if (flock(g_tenant_shm_fd, LOCK_UN)) { abort();
         }
     }
-    
-    fprintf(stderr, "[TENANT_SHM] 租户共享内存初始化成功\n");
+
+    fprintf(stderr, "[TENANT_SHM] Tenant shared memory initialized\n");
     return 0;
 }
 
-// 销毁租户共享内存
+
 int tenant_shm_destroy(void) {
     if (g_tenant_shm == NULL) {
         return 0;
     }
-    
+
     munmap(g_tenant_shm, TENANT_SHM_SIZE);
     g_tenant_shm = NULL;
-    
+
     if (g_tenant_shm_fd >= 0) {
         close(g_tenant_shm_fd);
         g_tenant_shm_fd = -1;
@@ -458,14 +458,14 @@ int tenant_shm_destroy(void) {
         g_tenant_policy_fd = -1;
     }
     g_tenant_policy_writable = 0;
-    
+
     shm_unlink(tenant_shm_name());
-    
-    fprintf(stderr, "[TENANT_SHM] 租户共享内存已销毁\n");
+
+    fprintf(stderr, "[TENANT_SHM] Tenant shared memory destroyed\n");
     return 0;
 }
 
-// 获取租户共享内存指针
+
 tenant_shared_memory_t* tenant_shm_get_ptr(void) {
     if (g_tenant_shm == NULL) {
         tenant_shm_init();
@@ -473,7 +473,7 @@ tenant_shared_memory_t* tenant_shm_get_ptr(void) {
     return g_tenant_shm;
 }
 
-// 加锁
+
 #if defined(__SANITIZE_THREAD__)
 void __tsan_acquire(void *addr);
 void __tsan_release(void *addr);
@@ -538,7 +538,7 @@ void tenant_shm_lock(tenant_shared_memory_t* data) {
     }
 }
 
-// 解锁
+
 void tenant_shm_unlock(tenant_shared_memory_t* data) {
     if (data) {
         __atomic_add_fetch(&data->version, 1, __ATOMIC_RELEASE);
@@ -661,30 +661,30 @@ void tenant_unlock(tenant_shared_memory_t* data, uint32_t tenant_id) {
     }
 }
 
-// 创建租户
+
 int tenant_create(uint32_t tenant_id, const char *name, const tenant_quota_t *quota) {
     if (tenant_id == 0 || tenant_id >= MAX_TENANTS || !g_tenant_policy_writable) {
-        fprintf(stderr, "[TENANT] 无效的租户ID: %u\n", tenant_id);
+        fprintf(stderr, "[TENANT] Invalid tenant ID: %u\n", tenant_id);
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     tenant_shm_lock(shm);
-    
+
     tenant_info_t *tenant = &shm->tenants[tenant_id];
-    
-    // 检查租户是否已存在
+
+
     if (tenant->status != TENANT_STATUS_INACTIVE) {
-        fprintf(stderr, "[TENANT] 租户%u已存在\n", tenant_id);
+        fprintf(stderr, "[TENANT] Tenant %u already exists\n", tenant_id);
         tenant_shm_unlock(shm);
         return -1;
     }
-    
-    // 初始化租户信息
+
+
     memset(tenant, 0, sizeof(tenant_info_t));
     tenant->tenant_id = tenant_id;
     strncpy(tenant->tenant_name, name ? name : "unnamed", TENANT_NAME_MAX - 1);
@@ -692,12 +692,12 @@ int tenant_create(uint32_t tenant_id, const char *name, const tenant_quota_t *qu
     __atomic_store_n((int *)&tenant->status, TENANT_STATUS_ACTIVE, __ATOMIC_RELEASE);
     tenant->created_at = time(NULL);
     tenant->last_active_at = tenant->created_at;
-    
-    // 设置配额
+
+
     if (quota) {
         memcpy(&tenant->quota, quota, sizeof(tenant_quota_t));
     } else {
-        // 使用默认配额
+
         tenant->quota.max_qp_per_tenant = 100;
         tenant->quota.max_mr_per_tenant = 1000;
         tenant->quota.max_memory_per_tenant = 1024ULL * 1024 * 1024; // 1GB
@@ -711,26 +711,26 @@ int tenant_create(uint32_t tenant_id, const char *name, const tenant_quota_t *qu
         return -1;
     }
     memset(&tenant->quota, 0, sizeof(tenant->quota));
-    
+
     __atomic_add_fetch(&shm->active_tenant_count, 1, __ATOMIC_RELEASE);
-    
+
     tenant_shm_unlock(shm);
-    
-    fprintf(stderr, "[TENANT] 租户%u(%s)创建成功\n", tenant_id, tenant->tenant_name);
+
+    fprintf(stderr, "[TENANT] Tenant %u (%s) created\n", tenant_id, tenant->tenant_name);
     return 0;
 }
 
-// 删除租户
+
 int tenant_delete(uint32_t tenant_id) {
     if (tenant_id == 0 || tenant_id >= MAX_TENANTS || !g_tenant_policy_writable) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     /* Two-phase locking: mark inactive under the per-tenant lock, then clear
      * metadata rows under the metadata mutex.  Never hold both at once. */
     tenant_lock(shm, tenant_id);
@@ -738,7 +738,7 @@ int tenant_delete(uint32_t tenant_id) {
     if (__atomic_load_n((int *)&tenant->status, __ATOMIC_ACQUIRE) ==
         TENANT_STATUS_INACTIVE) {
         tenant_unlock(shm, tenant_id);
-        fprintf(stderr, "[TENANT] 租户%u不存在\n", tenant_id);
+        fprintf(stderr, "[TENANT] Tenant %u does not exist\n", tenant_id);
         return -1;
     }
     __atomic_store_n((int *)&tenant->status, TENANT_STATUS_INACTIVE, __ATOMIC_RELEASE);
@@ -762,22 +762,22 @@ int tenant_delete(uint32_t tenant_id) {
 
     tenant_quota_t empty = {0};
     if (policy_write_entry(tenant_id, &empty, 0) != 0) return -1;
-    
-    fprintf(stderr, "[TENANT] 租户%u已删除\n", tenant_id);
+
+    fprintf(stderr, "[TENANT] Tenant %u deleted\n", tenant_id);
     return 0;
 }
 
-// 获取租户信息
+
 int tenant_get_info(uint32_t tenant_id, tenant_info_t *info) {
     if (!info || tenant_id >= MAX_TENANTS) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     /* Metadata fields and usage live under different locks; snapshot them
      * sequentially without nesting either lock. */
     tenant_info_t tmp;
@@ -798,22 +798,22 @@ int tenant_get_info(uint32_t tenant_id, tenant_info_t *info) {
     tmp.accounting_sequence = tenant->accounting_sequence;
     tenant_unlock(shm, tenant_id);
     *info = tmp;
-    
+
     if (tenant_policy_get_quota(tenant_id, &info->quota) != 0) return -1;
     return (info->status != TENANT_STATUS_INACTIVE) ? 0 : -1;
 }
 
-// 设置租户状态
+
 int tenant_set_status(uint32_t tenant_id, enum tenant_status status) {
     if (tenant_id >= MAX_TENANTS || !g_tenant_policy_writable) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     tenant_lock(shm, tenant_id);
     tenant_info_t *tenant = &shm->tenants[tenant_id];
     if (__atomic_load_n((int *)&tenant->status, __ATOMIC_ACQUIRE) ==
@@ -825,22 +825,22 @@ int tenant_set_status(uint32_t tenant_id, enum tenant_status status) {
     __atomic_fetch_add(&tenant->accounting_sequence, 1, __ATOMIC_ACQ_REL);
     tenant->last_active_at = time(NULL);
     tenant_unlock(shm, tenant_id);
-    
-    fprintf(stderr, "[TENANT] 租户%u状态更新为%d\n", tenant_id, status);
+
+    fprintf(stderr, "[TENANT] Tenant %u status updated to %d\n", tenant_id, status);
     return 0;
 }
 
-// 更新租户配额
+
 int tenant_update_quota(uint32_t tenant_id, const tenant_quota_t *quota) {
     if (!quota || tenant_id >= MAX_TENANTS || !g_tenant_policy_writable) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     tenant_info_t *tenant = &shm->tenants[tenant_id];
     tenant_lock(shm, tenant_id);
     if (__atomic_load_n((int *)&tenant->status, __ATOMIC_ACQUIRE) ==
@@ -857,12 +857,12 @@ int tenant_update_quota(uint32_t tenant_id, const tenant_quota_t *quota) {
         tenant->last_active_at = time(NULL);
     }
     tenant_unlock(shm, tenant_id);
-    
-    fprintf(stderr, "[TENANT] 租户%u配额已更新\n", tenant_id);
+
+    fprintf(stderr, "[TENANT] Tenant %u quota updated\n", tenant_id);
     return 0;
 }
 
-// 将进程绑定到租户
+
 int tenant_bind_process(pid_t pid, uint32_t tenant_id) {
     return tenant_bind_process_identity(pid, 0, tenant_id);
 }
@@ -872,27 +872,27 @@ int tenant_bind_process_identity(pid_t pid, uint64_t start_time,
     if (tenant_id >= MAX_TENANTS) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     tenant_shm_lock(shm);
-    
-    // 检查租户是否有效
+
+
     tenant_info_t *tenant = &shm->tenants[tenant_id];
     if (__atomic_load_n((int *)&tenant->status, __ATOMIC_ACQUIRE) !=
         TENANT_STATUS_ACTIVE) {
-        fprintf(stderr, "[TENANT] 租户%u未激活\n", tenant_id);
+        fprintf(stderr, "[TENANT] Tenant %u is not active\n", tenant_id);
         tenant_shm_unlock(shm);
         return -1;
     }
-    
-    // 查找或创建 PID + start_time 映射
+
+
     int found = -1;
     int empty_slot = -1;
-    
+
     for (int i = 0; i < MAX_PROCESSES; i++) {
         if (__atomic_load_n(&shm->pid_mappings[i].row_seq, __ATOMIC_ACQUIRE) & 1U)
             continue;
@@ -905,24 +905,24 @@ int tenant_bind_process_identity(pid_t pid, uint64_t start_time,
             empty_slot = i;
         }
     }
-    
+
     /* Keep a different start_time for the same numeric PID in a separate
      * slot. The old identity may be pending RDMA-object reclamation. */
     int idx = (found >= 0) ? found : empty_slot;
-    
+
     if (idx < 0) {
-        fprintf(stderr, "[TENANT] PID映射表已满\n");
+        fprintf(stderr, "[TENANT] PID mapping table is full\n");
         tenant_shm_unlock(shm);
         return -1;
     }
-    
+
     // PID reuse is a distinct process identity and retains the old pending row.
     if (found < 0) {
         __atomic_add_fetch(&tenant->process_count, 1, __ATOMIC_ACQ_REL);
         __atomic_add_fetch(&shm->total_process_count, 1, __ATOMIC_ACQ_REL);
     }
-    
-    // 更新映射
+
+
     pid_tenant_mapping_t *row = &shm->pid_mappings[idx];
     mapping_begin_write(row);
     if (found < 0) memset(row, 0, sizeof(*row));
@@ -931,7 +931,7 @@ int tenant_bind_process_identity(pid_t pid, uint64_t start_time,
     row->mapped_at = time(NULL);
     row->start_time = start_time;
     mapping_end_write(row);
-    
+
     // The display list stores numeric PIDs; keep it unique even if an old
     // start_time identity for the same PID remains pending.
     if (found < 0) {
@@ -942,17 +942,17 @@ int tenant_bind_process_identity(pid_t pid, uint64_t start_time,
             if (tenant->processes[i] == 0) { tenant->processes[i] = pid; break; }
         }
     }
-    
+
     __atomic_fetch_add(&tenant->accounting_sequence, 1, __ATOMIC_ACQ_REL);
     tenant->last_active_at = time(NULL);
-    
+
     tenant_shm_unlock(shm);
-    
-    fprintf(stderr, "[TENANT] 进程%d绑定到租户%u\n", pid, tenant_id);
+
+    fprintf(stderr, "[TENANT] Process %d bound to tenant %u\n", pid, tenant_id);
     return 0;
 }
 
-// 解除进程与租户的绑定
+
 int tenant_unbind_process(pid_t pid) {
     return tenant_unbind_process_internal(pid, 0, 0);
 }
@@ -967,17 +967,17 @@ static int tenant_unbind_process_internal(pid_t pid, uint64_t start_time,
     if (!shm) {
         return -1;
     }
-    
+
     tenant_shm_lock(shm);
-    
-    // 查找PID映射
+
+
     for (int i = 0; i < MAX_PROCESSES; i++) {
         pid_tenant_mapping_t snap;
         if (mapping_read_snapshot(&shm->pid_mappings[i], &snap) != 0) continue;
         if (snap.pid == pid &&
             (!strict_start_time || snap.start_time == start_time)) {
             uint32_t tenant_id = snap.tenant_id;
-            
+
             // Keep the display PID while another start_time identity for the
             // same PID remains mapped to this tenant.
             tenant_info_t *tenant = &shm->tenants[tenant_id];
@@ -997,9 +997,8 @@ static int tenant_unbind_process_internal(pid_t pid, uint64_t start_time,
             }
             if (__atomic_load_n(&tenant->process_count, __ATOMIC_ACQUIRE) > 0)
                 __atomic_sub_fetch(&tenant->process_count, 1, __ATOMIC_ACQ_REL);
-            
-            // 清除映射（先折算本行的 pending-destroy 标记，避免 unbind 把
-            // 租户级 pending 留成无主孤儿）
+
+
             pid_tenant_mapping_t *row = &shm->pid_mappings[i];
             {
                 tenant_resource_usage_t *pu = &tenant->usage;
@@ -1022,38 +1021,38 @@ static int tenant_unbind_process_internal(pid_t pid, uint64_t start_time,
             mapping_begin_write(row);
             memset(row, 0, sizeof(*row));
             mapping_end_write(row);
-            
+
             if (__atomic_load_n(&shm->total_process_count, __ATOMIC_ACQUIRE) > 0)
                 __atomic_sub_fetch(&shm->total_process_count, 1, __ATOMIC_ACQ_REL);
-            
+
             tenant_shm_unlock(shm);
-            
-            fprintf(stderr, "[TENANT] 进程%d从租户%u解绑\n", pid, tenant_id);
+
+            fprintf(stderr, "[TENANT] Process %d unbound from tenant %u\n", pid, tenant_id);
             return 0;
         }
     }
-    
+
     tenant_shm_unlock(shm);
-    
-    fprintf(stderr, "[TENANT] 进程%d未绑定到任何租户\n", pid);
+
+    fprintf(stderr, "[TENANT] Process %d is not bound to any tenant\n", pid);
     return -1;
 }
 
-// 获取进程所属的租户ID
+
 int tenant_get_process_tenant(pid_t pid, uint32_t *tenant_id) {
     if (!tenant_id) {
         return -1;
     }
-    
-    *tenant_id = 0; // 默认租户
-    
+
+    *tenant_id = 0;
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     tenant_shm_lock(shm);
-    
+
     for (int i = 0; i < MAX_PROCESSES; i++) {
         pid_tenant_mapping_t snap;
         if (mapping_read_snapshot(&shm->pid_mappings[i], &snap) != 0) continue;
@@ -1063,26 +1062,26 @@ int tenant_get_process_tenant(pid_t pid, uint32_t *tenant_id) {
             return 0;
         }
     }
-    
+
     tenant_shm_unlock(shm);
-    return -1; // 未找到
+    return -1;
 }
 
-// 更新租户资源使用
+
 int tenant_update_resource_usage(uint32_t tenant_id, const tenant_resource_usage_t *usage) {
     if (!usage || tenant_id >= MAX_TENANTS) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     tenant_lock(shm, tenant_id);
-    
+
     tenant_info_t *tenant = &shm->tenants[tenant_id];
-    
+
     if (tenant->status != TENANT_STATUS_ACTIVE) {
         tenant_unlock(shm, tenant_id);
         return -1;
@@ -1095,7 +1094,7 @@ int tenant_update_resource_usage(uint32_t tenant_id, const tenant_resource_usage
     memcpy(&tenant->usage, usage, sizeof(tenant_resource_usage_t));
     __atomic_fetch_add(&tenant->accounting_sequence, 1, __ATOMIC_ACQ_REL);
     tenant->last_active_at = time(NULL);
-    
+
     tenant_unlock(shm, tenant_id);
 #ifdef MTRDMA_ACCOUNTING_TRACE
     if (qp_before != usage->qp_count || mtrdma_tenant_trace_handle) {
@@ -1114,7 +1113,7 @@ int tenant_update_resource_usage(uint32_t tenant_id, const tenant_resource_usage
         fflush(stderr);
     }
 #endif
-    
+
     return 0;
 }
 
@@ -1786,61 +1785,61 @@ int tenant_rebuild_global_usage_snapshot(void) {
     return shm_update_global_resources(&total);
 }
 
-// 获取租户资源使用
+
 int tenant_get_resource_usage(uint32_t tenant_id, tenant_resource_usage_t *usage) {
     if (!usage || tenant_id >= MAX_TENANTS) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     if (tenant_id > 0) tenant_lock(shm, tenant_id);
     else tenant_shm_lock(shm);
-    
+
     tenant_info_t *tenant = &shm->tenants[tenant_id];
-    
+
     if (tenant->status != TENANT_STATUS_ACTIVE) {
         if (tenant_id > 0) tenant_unlock(shm, tenant_id);
         else tenant_shm_unlock(shm);
         return -1;
     }
-    
+
     memcpy(usage, &tenant->usage, sizeof(tenant_resource_usage_t));
-    
+
     if (tenant_id > 0) tenant_unlock(shm, tenant_id);
     else tenant_shm_unlock(shm);
-    
+
     return 0;
 }
 
-// 检查租户资源限制
+
 bool tenant_check_resource_limit(uint32_t tenant_id, int resource_type, uint32_t requested_amount) {
     if (tenant_id >= MAX_TENANTS) {
         return false;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     tenant_quota_t quota;
     if (!shm || tenant_policy_get_quota(tenant_id, &quota) != 0) {
         return true; // Missing/unreadable policy must fail closed.
     }
-    
+
     if (tenant_id > 0) tenant_lock(shm, tenant_id);
     else tenant_shm_lock(shm);
-    
+
     tenant_info_t *tenant = &shm->tenants[tenant_id];
-    
+
     if (tenant->status != TENANT_STATUS_ACTIVE) {
         if (tenant_id > 0) tenant_unlock(shm, tenant_id);
         else tenant_shm_unlock(shm);
-        return true; // 非活跃租户，拒绝请求
+        return true;
     }
-    
+
     bool exceeded = false;
-    
+
     switch (resource_type) {
         case 0: // QP
             if (tenant->usage.qp_count + requested_amount > quota.max_qp_per_tenant) {
@@ -1868,15 +1867,15 @@ bool tenant_check_resource_limit(uint32_t tenant_id, int resource_type, uint32_t
             }
             break;
     }
-    
+
     if (tenant_id > 0) tenant_unlock(shm, tenant_id);
     else tenant_shm_unlock(shm);
-    
+
     if (exceeded) {
-        fprintf(stderr, "[TENANT] 租户%u超出资源限制(type=%d, request=%u)\n", 
+        fprintf(stderr, "[TENANT] Tenant %u exceeded resource limit (type=%d, request=%u)\n",
                 tenant_id, resource_type, requested_amount);
     }
-    
+
     return exceeded;
 }
 
@@ -2236,17 +2235,17 @@ int tenant_release_bundle(uint32_t tenant_id, const tenant_bundle_req_t *req) {
     return 0;
 }
 
-// 获取所有活跃租户列表
+
 int tenant_get_active_list(tenant_info_t *tenants, int max_count) {
     if (!tenants || max_count <= 0) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     /* Two-phase snapshot: collect active ids under the metadata lock, then
      * copy each tenant under its own lock.  Never nest metadata->tenant. */
     uint32_t ids[MAX_TENANTS];
@@ -2278,7 +2277,7 @@ int tenant_get_active_list(tenant_info_t *tenants, int max_count) {
     return count;
 }
 
-// 打印所有租户信息
+
 void tenant_print_all(void) {
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
@@ -2296,8 +2295,8 @@ void tenant_print_all(void) {
             ids[id_count++] = (uint32_t)i;
     tenant_shm_unlock(shm);
 
-    fprintf(stderr, "\n========== 租户列表 ==========\n");
-    fprintf(stderr, "活跃租户数: %u, 总进程数: %u\n", active_count, total_count);
+    fprintf(stderr, "\n========== Tenant List ==========\n");
+    fprintf(stderr, "Active tenants: %u, Total processes: %u\n", active_count, total_count);
     fprintf(stderr, "------------------------------\n");
     for (int k = 0; k < id_count; k++) {
         uint32_t id = ids[k];
@@ -2317,49 +2316,49 @@ void tenant_print_all(void) {
         tenant_unlock(shm, id);
         tenant_quota_t quota = {0};
         if (tenant_policy_get_quota(id, &quota) != 0) continue;
-        fprintf(stderr, "租户ID: %u\n", info.tenant_id);
-        fprintf(stderr, "  名称: %s\n", info.tenant_name);
-        fprintf(stderr, "  状态: %s\n",
-                info.status == TENANT_STATUS_ACTIVE ? "活跃" :
-                (info.status == TENANT_STATUS_SUSPENDED ? "暂停" : "未激活"));
+        fprintf(stderr, "Tenant ID: %u\n", info.tenant_id);
+        fprintf(stderr, "  Name: %s\n", info.tenant_name);
+        fprintf(stderr, "  Status: %s\n",
+                info.status == TENANT_STATUS_ACTIVE ? "active" :
+                (info.status == TENANT_STATUS_SUSPENDED ? "paused" : "inactive"));
         fprintf(stderr, "  QP: %d/%u\n", info.usage.qp_count, quota.max_qp_per_tenant);
         fprintf(stderr, "  MR: %d/%u\n", info.usage.mr_count, quota.max_mr_per_tenant);
-        fprintf(stderr, "  内存: %llu/%llu bytes\n",
+        fprintf(stderr, "  Memory: %llu/%llu bytes\n",
                 (unsigned long long)info.usage.memory_used,
                 (unsigned long long)quota.max_memory_per_tenant);
-        fprintf(stderr, "  进程数: %u\n", info.process_count);
-        fprintf(stderr, "  创建时间: %s", ctime(&info.created_at));
+        fprintf(stderr, "  Processes: %u\n", info.process_count);
+        fprintf(stderr, "  Created at: %s", ctime(&info.created_at));
     }
     fprintf(stderr, "==============================\n\n");
 }
 
-// 获取租户统计信息
+
 int tenant_get_statistics(uint32_t tenant_id, uint64_t *total_qp_creates, uint64_t *total_mr_regs) {
     if (!total_qp_creates || !total_mr_regs || tenant_id >= MAX_TENANTS) {
         return -1;
     }
-    
+
     tenant_shared_memory_t *shm = tenant_shm_get_ptr();
     if (!shm) {
         return -1;
     }
-    
+
     if (tenant_id > 0) tenant_lock(shm, tenant_id);
     else tenant_shm_lock(shm);
-    
+
     tenant_info_t *tenant = &shm->tenants[tenant_id];
-    
+
     if (tenant->status != TENANT_STATUS_ACTIVE) {
         if (tenant_id > 0) tenant_unlock(shm, tenant_id);
         else tenant_shm_unlock(shm);
         return -1;
     }
-    
+
     *total_qp_creates = tenant->usage.total_qp_creates;
     *total_mr_regs = tenant->usage.total_mr_regs;
-    
+
     if (tenant_id > 0) tenant_unlock(shm, tenant_id);
     else tenant_shm_unlock(shm);
-    
+
     return 0;
 }

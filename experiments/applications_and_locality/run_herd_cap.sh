@@ -54,7 +54,7 @@ setup_tenant() {  # $1 = tag
   sudo -n env MTRDMA_BINDING_CONFIG="$WS/binding.conf" \
     "$B/tenant_manager" --create 1 --name herd_atk --quota 20,100000,65536,50000,5000 \
     >"$OUT/$1_create.log" 2>&1
-  if grep -qiE '已存在|already exist' "$OUT/$1_create.log"; then
+  if grep -qiE 'already exist' "$OUT/$1_create.log"; then
     echo "FATAL: tenant create reported already-exists in $1_create.log" >&2
     exit 62
   fi

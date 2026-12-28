@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.10)
-project(rdma_intercept_ldpreload VERSION 1.0.0 LANGUAGES C)
+project(mtrdma VERSION 1.0.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# 编译选项
+# Compiler flags
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -fPIC -DNO_DEBUG")
 set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -g -O0 -DDEBUG")
 set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O2 -DNDEBUG")
@@ -15,16 +15,16 @@ if(MTRDMA_FAULT_INJECTION)
     add_compile_definitions(MTRDMA_FAULT_INJECTION=1)
 endif()
 
-# 链接选项 - 防止未定义符号导致的问题
+# Linker flags (disallow undefined symbols)
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-undefined")
 
-# 版本脚本路径
+# Symbol version script
 set(RDMA_INTERCEPT_VERSION_SCRIPT ${CMAKE_SOURCE_DIR}/src/rdma_intercept.map)
 
-# 查找依赖
+# Dependencies
 find_package(Threads REQUIRED)
 
-# 包含目录
+# Include directories
 include_directories(
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
@@ -32,10 +32,10 @@ include_directories(
     /usr/include/bpf
 )
 
-# 链接目录
+# Library directories
 link_directories(/usr/lib/x86_64-linux-gnu)
 
-# 源文件
+# Interposer sources
 set(INTERCEPT_SOURCES
     src/intercept_core.c
     src/rdma_hooks_tenant.c
@@ -53,7 +53,7 @@ set(INTERCEPT_SOURCES
 
 
 
-# 基于共享内存的数据收集服务
+# Shared-memory telemetry collector
 add_executable(collector_server_shm src/collector_server_shm.c)
 target_link_libraries(collector_server_shm 
     shared_memory
@@ -66,7 +66,7 @@ target_link_libraries(collector_server_shm
     rt
 )
 
-# 主拦截库
+# Primary RDMA control-plane interposer library
 add_library(rdma_intercept SHARED ${INTERCEPT_SOURCES})
 target_link_libraries(rdma_intercept 
     ibverbs
@@ -85,7 +85,7 @@ target_link_libraries(rdma_intercept
 )
 set_target_properties(rdma_intercept PROPERTIES LINK_FLAGS "-Wl,--version-script=${RDMA_INTERCEPT_VERSION_SCRIPT}")
 
-# 动态策略管理库
+# Dynamic policy library
 add_library(dynamic_policy_manager STATIC src/dynamic_policy_manager.c)
 target_link_libraries(dynamic_policy_manager 
     shared_memory
@@ -93,7 +93,7 @@ target_link_libraries(dynamic_policy_manager
     rt
 )
 
-# 性能优化器库
+# Performance optimizer helper library
 add_library(performance_optimizer STATIC src/performance_optimizer.c)
 target_link_libraries(performance_optimizer 
     shared_memory
@@ -101,7 +101,7 @@ target_link_libraries(performance_optimizer
     rt
 )
 
-# ★ 动态策略管理守护进程（方案A）
+# Host tenant management daemon
 add_executable(tenant_manager_daemon
     src/tenant_manager_daemon.c
     src/rdma_reconcile.c
@@ -112,7 +112,7 @@ target_link_libraries(tenant_manager_daemon
     rt
 )
 
-# ★ 动态策略管理客户端（方案A）
+# Tenant management CLI client
 add_executable(tenant_manager_client src/tenant_manager_client.c)
 target_link_libraries(tenant_manager_client 
     Threads::Threads
@@ -125,14 +125,14 @@ target_link_libraries(mtrdmactl
     rt
 )
 
-# 共享内存库
+# Shared-memory base library
 add_library(shared_memory STATIC src/shm/shared_memory.c)
 target_link_libraries(shared_memory 
     Threads::Threads
     rt
 )
 
-# 租户共享内存库
+# Tenant shared-memory ledger library
 add_library(tenant_shared_memory STATIC
     src/shm/shared_memory_tenant.c
     src/mtrdma_binding.c
@@ -158,7 +158,7 @@ target_link_libraries(mtrdma_binding_probe
     rt
 )
 
-# eBPF监控库（共享内存版本）
+# eBPF shared-memory telemetry helper library
 add_library(ebpf_monitor_shm STATIC src/ebpf/ebpf_monitor_shm.c)
 target_link_libraries(ebpf_monitor_shm 
     shared_memory
@@ -167,7 +167,7 @@ target_link_libraries(ebpf_monitor_shm
     z
 )
 
-# 增强型eBPF监控库
+# Enhanced eBPF telemetry helper library
 add_library(ebpf_enhanced_monitor STATIC src/ebpf/ebpf_enhanced_monitor.c)
 target_link_libraries(ebpf_enhanced_monitor 
     shared_memory
@@ -177,7 +177,6 @@ target_link_libraries(ebpf_enhanced_monitor
     rt
 )
 
-# eBPF监控程序（共享内存版本）- 使用独立的main文件
 # add_executable(ebpf_monitor_shm_exe src/ebpf/ebpf_monitor_shm_main.c)
 # target_link_libraries(ebpf_monitor_shm_exe 
 #     ebpf_monitor_shm
@@ -188,11 +187,9 @@ target_link_libraries(ebpf_enhanced_monitor
 #     rt
 # )
 
-# 测试程序（已移除，使用tests目录下的脚本）
 
-# 单元测试（已移除，使用tests目录下的脚本）
 
-# 安装规则
+# Install rules
 install(TARGETS rdma_intercept
     LIBRARY DESTINATION lib
 )
