@@ -20,11 +20,17 @@
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
+#include <inttypes.h>
+#include <stdatomic.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <infiniband/verbs.h>
 #include "rdma_intercept.h"
 #include "ebpf/ebpf_monitor_shm.h"
 #include "shm/shared_memory.h"
 #include "shm/shared_memory_tenant.h"
+#include "mtrdma_binding.h"
 
 /* 函数指针类型定义 */
 typedef struct ibv_qp *(*ibv_create_qp_fn)(struct ibv_pd *, struct ibv_qp_init_attr *);
@@ -35,6 +41,7 @@ typedef struct ibv_pd *(*ibv_alloc_pd_fn)(struct ibv_context *);
 typedef int (*ibv_dealloc_pd_fn)(struct ibv_pd *);
 typedef int (*ibv_dereg_mr_fn)(struct ibv_mr *);
 typedef struct ibv_mr *(*ibv_reg_mr_fn)(struct ibv_pd *, void *, size_t, int);
+typedef struct ibv_mr *(*ibv_reg_mr_iova2_fn)(struct ibv_pd *, void *, size_t, uint64_t, unsigned int);
 typedef struct ibv_qp *(*ibv_create_qp_ex_fn)(struct ibv_context *, struct ibv_qp_init_attr_ex *);
 typedef struct ibv_context *(*ibv_open_device_fn)(struct ibv_device *);
 
@@ -47,6 +54,8 @@ static ibv_alloc_pd_fn real_ibv_alloc_pd = NULL;
 static ibv_dealloc_pd_fn real_ibv_dealloc_pd = NULL;
 static ibv_dereg_mr_fn real_ibv_dereg_mr = NULL;
 static ibv_reg_mr_fn real_ibv_reg_mr = NULL;
+static ibv_reg_mr_iova2_fn real_ibv_reg_mr_iova2 = NULL;
+static _Thread_local bool forwarding_mr_registration;
 static ibv_open_device_fn real_ibv_open_device = NULL;
 
 /* 存储每个verbs context的原始create_qp_ex函数指针，用于拦截替换 */
@@ -65,8 +74,36 @@ static pthread_once_t hooks_init_once = PTHREAD_ONCE_INIT;
 static int ebpf_initialized = 0;
 static int tenant_initialized = 0;
 
-/* 记录初始化时的PID，用于检测fork后的子进程 */
-static pid_t cached_pid = 0;
+/* Opt-in accounting trace for diagnosing the QP ledger drift.  This is only
+ * compiled into a dedicated diagnostic build and does not alter admission or
+ * release behavior. */
+#ifdef MTRDMA_ACCOUNTING_TRACE
+static __thread struct ibv_qp *g_trace_qp_handle;
+
+static uint64_t qp_trace_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int qp_trace_count(uint32_t tenant_id) {
+    tenant_resource_usage_t usage;
+    if (tenant_get_resource_usage(tenant_id, &usage) != 0) return -1;
+    return usage.qp_count;
+}
+
+static void qp_trace_event(const char *event, struct ibv_qp *qp,
+                           uint32_t tenant_id, int delta, int qp_count) {
+    fprintf(stderr,
+            "[QPTRACE] ts_ns=%" PRIu64 " pid=%ld tid=%lu event=%s handle=%p tenant=%u delta=%d qp_count=%d\n",
+            qp_trace_now_ns(), (long)getpid(), (unsigned long)pthread_self(),
+            event, (void *)qp, tenant_id, delta, qp_count);
+    fflush(stderr);
+}
+#else
+#define qp_trace_count(tenant_id) (-1)
+#define qp_trace_event(event, qp, tenant_id, delta, qp_count) ((void)0)
+#endif
 
 /* MR操作速率限制状态 */
 static pthread_mutex_t mr_rate_limit_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -132,24 +169,6 @@ static bool check_mr_rate_limit(void) {
     return allowed;
 }
 
-/* 通过共享内存获取进程资源使用情况 */
-static int get_process_resources_via_shared_memory(int pid, resource_usage_t *usage)
-{
-    if (!usage) {
-        return -1;
-    }
-    
-    int result = shm_get_process_resources(pid, usage);
-    if (result == 0) {
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] 从共享内存获取进程资源: PID=%d, QP=%d, MR=%d\n", 
-                pid, usage->qp_count, usage->mr_count);
-    } else {
-        memset(usage, 0, sizeof(resource_usage_t));
-    }
-    
-    return result;
-}
-
 /* 通过共享内存获取全局资源使用情况 */
 static int get_global_resources_via_shared_memory(resource_usage_t *usage)
 {
@@ -169,57 +188,492 @@ static int get_global_resources_via_shared_memory(resource_usage_t *usage)
 }
 
 /* 获取进程的租户ID */
-static uint32_t get_current_tenant_id(void) {
-    /* E7: cgroup 成员身份派生优先 (防 RDMA_TENANT_ID 冒用)。
-     * 进程位于 rdma:/tenant<N> 子组时, 租户身份【强制】从 cgroup 成员关系派生并重绑:
-     * 即使环境变量被冒用 (设成受害者的 ID), 记账也归属攻击者自己的租户。
-     * 部署面由 orchestrator 为每个租户建 tenant<N> 子组并放进程。 */
-    if (1) {
-        FILE *cgf = fopen("/proc/self/cgroup", "r");
-        if (cgf) {
-            char cgline[512];
-            while (fgets(cgline, sizeof(cgline), cgf)) {
-                char *seg = strstr(cgline, "rdma:/tenant");
-                if (seg) {
-                    uint32_t t = (uint32_t)strtoul(seg + strlen("rdma:/tenant"), NULL, 10);
-                    if (t != 0 && tenant_shm_init() == 0 &&
-                        tenant_bind_process(getpid(), t) == 0) {
-                        tenant_initialized = 1;
-                        break;
-                    }
-                }
+/* ===== [ZC-PACE v4] shared deregistration pacing ======================
+ * One 8-byte atomic reservation slot per tenant in /dev/shm.  All processes
+ * of a tenant map the same file, so the configured rate is tenant-wide.
+ * The slot reserves a future execution time; CAS loses retry rather than
+ * over-issuing.  A late caller inherits the previous reservation + interval.
+ * Only deregistration is paced; registration remains subject to admission.
+ * ==================================================================== */
+static uint32_t get_current_tenant_id(void);
+static _Atomic uint64_t *g_pace_slot_ptr = NULL;
+static uint64_t g_pace_interval_ns = 0;
+static uint64_t g_pace_min_interval_ns = 0;
+static int g_pace_reg = 0;
+static int g_pace_dereg = 0;
+static int g_pace_adaptive = 0;
+static uint32_t g_pace_u_low_pct = 70;
+static uint32_t g_pace_u_high_pct = 90;
+static uint32_t g_pace_tenant_id = 0;
+static uint32_t g_pace_mr_cap = 0;
+static int g_coord_reg_bp = 0;
+static uint32_t g_coord_soft_pct = 80;
+static int g_fair_admit = 0;
+static int g_behavior_admit = 0;
+static double g_ewma_win_s = 0.200;
+static double g_ewma_thresh_ops = 50.0;
+static __thread double g_ewma_dereg_rate = 0.0;
+static __thread uint64_t g_ewma_last_ns = 0;
+
+static inline double zc_ewma_decay(double dt_s, double w_s) {
+    if (dt_s <= 0.0) return 1.0;
+    double x = dt_s / w_s;
+    return 1.0 / (1.0 + x + 0.5 * x * x);
+}
+
+static uint64_t zc_mono_ns(void);
+static void zc_ewma_on_dereg(void) {
+    if (!g_behavior_admit) return;
+    uint64_t now = zc_mono_ns();
+    if (g_ewma_last_ns != 0 && now > g_ewma_last_ns) {
+        double dt_s = (double)(now - g_ewma_last_ns) * 1e-9;
+        g_ewma_dereg_rate *= zc_ewma_decay(dt_s, g_ewma_win_s);
+    }
+    g_ewma_dereg_rate += (1.0 / g_ewma_win_s);
+    g_ewma_last_ns = now;
+}
+
+static double zc_ewma_get_rate(void) {
+    uint64_t now = zc_mono_ns();
+    if (g_ewma_last_ns != 0 && now > g_ewma_last_ns) {
+        double dt_s = (double)(now - g_ewma_last_ns) * 1e-9;
+        g_ewma_dereg_rate *= zc_ewma_decay(dt_s, g_ewma_win_s);
+        g_ewma_last_ns = now;
+    }
+    double r = g_ewma_dereg_rate;
+    return r;
+}
+static pthread_once_t g_pace_once = PTHREAD_ONCE_INIT;
+
+static uint64_t zc_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void zc_pace_init(void) {
+    const char *mode = getenv("RDMA_INTERCEPT_PACE_MODE");
+    const char *text = getenv("RDMA_INTERCEPT_PACE_OPS");
+    if (!text || !*text) text = getenv("RDMA_INTERCEPT_DEREG_PACE_OPS");
+    unsigned long rate = text ? strtoul(text, NULL, 10) : 0;
+    uint32_t tenant = get_current_tenant_id();
+    if (!tenant) return;
+    // Admission classifiers also operate without a pacing clock.
+    if (rate) {
+        if (!mode || !*mode || strcmp(mode, "dereg") == 0) {
+            g_pace_dereg = 1;
+        } else if (strcmp(mode, "reg") == 0) {
+            g_pace_reg = 1;
+        } else if (strcmp(mode, "joint") == 0) {
+            g_pace_reg = 1;
+            g_pace_dereg = 1;
+        } else {
+            return;
+        }
+        char path[128];
+        snprintf(path, sizeof(path), "/dev/shm/mtrdma_pace_%u", tenant);
+        int fd = open(path, O_RDWR | O_CREAT, 0666);
+        if (fd < 0) return;
+        if (ftruncate(fd, sizeof(uint64_t)) != 0) { close(fd); return; }
+        void *m = mmap(NULL, sizeof(uint64_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) return;
+        g_pace_slot_ptr = (_Atomic uint64_t *)m;
+        g_pace_interval_ns = 1000000000ull / rate;
+        if (!g_pace_interval_ns) g_pace_interval_ns = 1;
+        g_pace_tenant_id = tenant;
+
+        const char *adap = getenv("RDMA_INTERCEPT_PACE_ADAPTIVE");
+        if (adap && atoi(adap) > 0) {
+            g_pace_adaptive = 1;
+            const char *max_s = getenv("RDMA_INTERCEPT_PACE_MAX_OPS");
+            unsigned long max_rate = (max_s && *max_s) ? strtoul(max_s, NULL, 10) : (rate * 10);
+            if (max_rate < rate) max_rate = rate;
+            g_pace_min_interval_ns = 1000000000ull / max_rate;
+            if (!g_pace_min_interval_ns) g_pace_min_interval_ns = 1;
+            const char *ul = getenv("RDMA_INTERCEPT_PACE_U_LOW");
+            const char *uh = getenv("RDMA_INTERCEPT_PACE_U_HIGH");
+            if (ul && *ul) g_pace_u_low_pct = (uint32_t)atoi(ul);
+            if (uh && *uh) g_pace_u_high_pct = (uint32_t)atoi(uh);
+            if (g_pace_u_high_pct <= g_pace_u_low_pct) g_pace_u_high_pct = g_pace_u_low_pct + 1;
+            tenant_quota_t q;
+            if (tenant_policy_get_quota(tenant, &q) == 0) {
+                g_pace_mr_cap = q.max_mr_per_tenant;
             }
-            fclose(cgf);
         }
     }
+    const char *sp_all = getenv("RDMA_INTERCEPT_COORD_SOFT_PCT");
+    if (sp_all && *sp_all) g_coord_soft_pct = (uint32_t)atoi(sp_all);
+    const char *fa = getenv("RDMA_INTERCEPT_FAIR_ADMIT");
+    if (fa && atoi(fa) > 0) {
+        g_fair_admit = 1;
+        if (!g_pace_mr_cap) {
+            tenant_quota_t q;
+            if (tenant_policy_get_quota(tenant, &q) == 0) g_pace_mr_cap = q.max_mr_per_tenant;
+        }
+    }
+    const char *ba = getenv("RDMA_INTERCEPT_BEHAVIOR_ADMIT");
+    if (ba && atoi(ba) > 0) {
+        g_behavior_admit = 1;
+        const char *ws = getenv("RDMA_INTERCEPT_EWMA_WIN_MS");
+        if (ws && atof(ws) > 0.0) g_ewma_win_s = atof(ws) * 1e-3;
+        const char *th = getenv("RDMA_INTERCEPT_EWMA_DEREG_THRESH");
+        if (th && atof(th) > 0.0) g_ewma_thresh_ops = atof(th);
+        if (!g_pace_mr_cap) {
+            tenant_quota_t q;
+            if (tenant_policy_get_quota(tenant, &q) == 0) g_pace_mr_cap = q.max_mr_per_tenant;
+        }
+    }
+    const char *bp = getenv("RDMA_INTERCEPT_COORD_REG_BP");
+    if (bp && atoi(bp) > 0) {
+        g_coord_reg_bp = 1;
+        const char *sp = getenv("RDMA_INTERCEPT_COORD_SOFT_PCT");
+        if (sp && *sp) g_coord_soft_pct = (uint32_t)atoi(sp);
+        if (!g_pace_mr_cap) {
+            tenant_quota_t q;
+            if (tenant_policy_get_quota(tenant, &q) == 0) g_pace_mr_cap = q.max_mr_per_tenant;
+        }
+    }
+}
 
+static inline uint64_t zc_effective_interval_ns(bool is_dereg) {
+    uint64_t base_ns = g_pace_interval_ns;
+    if ((!is_dereg && !g_coord_reg_bp) || !g_pace_adaptive || !g_pace_min_interval_ns || g_pace_min_interval_ns >= base_ns) {
+        return base_ns;
+    }
+    uint32_t cap = g_pace_mr_cap;
+    tenant_shared_memory_t *shm = tenant_shm_get_ptr();
+    if (!shm || g_pace_tenant_id >= MAX_TENANTS) return base_ns;
+    if (cap == 0) {
+        cap = __atomic_load_n(&shm->tenants[g_pace_tenant_id].quota.max_mr_per_tenant, __ATOMIC_RELAXED);
+        if (cap == 0) return base_ns;
+    }
+    int cur = __atomic_load_n(&shm->tenants[g_pace_tenant_id].usage.mr_count, __ATOMIC_RELAXED);
+    if (cur <= 0) return base_ns;
+    uint64_t util_pct = ((uint64_t)cur * 100ull) / (uint64_t)cap;
+    if (util_pct <= g_pace_u_low_pct) return base_ns;
+    if (util_pct >= g_pace_u_high_pct) return g_pace_min_interval_ns;
+    uint64_t span_pct = g_pace_u_high_pct - g_pace_u_low_pct;
+    uint64_t pos_pct = util_pct - g_pace_u_low_pct;
+    uint64_t r_base = 1000000000ull / base_ns;
+    uint64_t r_max = 1000000000ull / g_pace_min_interval_ns;
+    uint64_t r_eff = r_base + ((r_max - r_base) * pos_pct) / span_pct;
+    if (r_eff == 0) return base_ns;
+    uint64_t eff_ns = 1000000000ull / r_eff;
+    return eff_ns ? eff_ns : 1;
+}
+
+static void pace_mr_op(bool is_dereg) {
+    pthread_once(&g_pace_once, zc_pace_init);
+    int reg_bp_active = 0;
+    if (!is_dereg && g_coord_reg_bp && g_pace_slot_ptr && g_pace_interval_ns) {
+        tenant_shared_memory_t *shm = tenant_shm_get_ptr();
+        uint32_t cap = g_pace_mr_cap;
+        if (shm && g_pace_tenant_id < MAX_TENANTS) {
+            if (cap == 0) cap = __atomic_load_n(&shm->tenants[g_pace_tenant_id].quota.max_mr_per_tenant, __ATOMIC_RELAXED);
+            int cur = __atomic_load_n(&shm->tenants[g_pace_tenant_id].usage.mr_count, __ATOMIC_RELAXED);
+            if (cap > 0 && cur > 0 && (((uint64_t)cur * 100ull) / (uint64_t)cap) >= g_coord_soft_pct) {
+                reg_bp_active = 1;
+            }
+        }
+    }
+    if (is_dereg ? !g_pace_dereg : (!g_pace_reg && !reg_bp_active)) return;
+    if (!g_pace_slot_ptr || !g_pace_interval_ns) return;
+    uint64_t interval_ns = zc_effective_interval_ns(is_dereg);
+    uint64_t now = zc_mono_ns();
+    uint64_t prev = atomic_load_explicit(g_pace_slot_ptr, memory_order_relaxed);
+    for (;;) {
+        uint64_t slot = (prev + interval_ns <= now)
+                            ? now + interval_ns
+                            : prev + interval_ns;
+        if (atomic_compare_exchange_weak_explicit(g_pace_slot_ptr, &prev, slot,
+                memory_order_relaxed, memory_order_relaxed)) {
+            if (slot > now) {
+                struct timespec req = { .tv_sec = (time_t)((slot - now) / 1000000000ull),
+                                        .tv_nsec = (long)((slot - now) % 1000000000ull) };
+                while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
+            }
+            return;
+        }
+    }
+}
+/* ===== [ZC-PACE v4] end ============================================= */
+
+/* ===== [ZC-FASTPATH v3] ================================================= */static atomic_int g_zc_fastpath = -1;
+static atomic_int g_zc_pass = -1;
+static atomic_int g_zc_lat = -1;
+static atomic_int g_zc_stats = -1;
+static atomic_ulong g_zc_tid_calls, g_zc_tid_hits, g_zc_gen_invalid;
+static atomic_ulong g_zc_snap_skipped, g_zc_snap_refresh;
+static atomic_ulong g_zc_pass_reg, g_zc_pass_dereg;
+static atomic_ulong g_zc_reg_ok, g_zc_reg_fail, g_zc_dereg_ok, g_zc_dereg_fail;
+extern unsigned long mtrdma_binding_client_epoch(void);
+static uint32_t get_current_tenant_id_impl(void);
+static void update_current_process_resource_snapshot_impl(void);
+
+/* latency histograms: bucket b covers ns in [1000<<b, 1000<<(b+1)) */
+#define ZC_LAT_BUCKETS 48
+static atomic_ulong zc_lat_reg[ZC_LAT_BUCKETS], zc_lat_dereg[ZC_LAT_BUCKETS];
+
+static int zc_flag(const char *name) {
+    const char *e = getenv(name);
+    return (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+}
+static int zc_fastpath_enabled(void) {
+    int v = atomic_load_explicit(&g_zc_fastpath, memory_order_relaxed);
+    if (v < 0) { v = zc_flag("RDMA_INTERCEPT_FASTPATH"); atomic_store_explicit(&g_zc_fastpath, v, memory_order_relaxed); }
+    return v;
+}
+static int zc_pass_enabled(void) {
+    int v = atomic_load_explicit(&g_zc_pass, memory_order_relaxed);
+    if (v < 0) { v = zc_flag("RDMA_INTERCEPT_PASSTHROUGH"); atomic_store_explicit(&g_zc_pass, v, memory_order_relaxed); }
+    return v;
+}
+static int zc_lat_enabled(void) {
+    int v = atomic_load_explicit(&g_zc_lat, memory_order_relaxed);
+    if (v < 0) { v = zc_flag("RDMA_INTERCEPT_LATENCY"); atomic_store_explicit(&g_zc_lat, v, memory_order_relaxed); }
+    return v;
+}
+static int zc_stats_enabled(void) {
+    int v = atomic_load_explicit(&g_zc_stats, memory_order_relaxed);
+    if (v < 0) { v = zc_flag("RDMA_INTERCEPT_STATS"); atomic_store_explicit(&g_zc_stats, v, memory_order_relaxed); }
+    return v;
+}
+static inline void zc_lat_record(atomic_ulong *h, uint64_t ns) {
+    int b = 0;
+    uint64_t v = ns;
+    while (v > 1000 && b < ZC_LAT_BUCKETS - 1) { v >>= 1; b++; }
+    atomic_fetch_add_explicit(&h[b], 1, memory_order_relaxed);
+}
+static inline uint64_t zc_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+__attribute__((destructor)) static void zc_fastpath_stats(void) {
+    fprintf(stderr, "[ZC-MR-STATS] reg_ok=%lu reg_fail=%lu dereg_ok=%lu dereg_fail=%lu\n",
+            atomic_load_explicit(&g_zc_reg_ok, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_reg_fail, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_dereg_ok, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_dereg_fail, memory_order_relaxed));
+    fprintf(stderr, "[ZC-FASTPATH-STATS] tid_calls=%lu tid_hits=%lu gen_invalid=%lu snap_skip=%lu snap_refresh=%lu pass_reg=%lu pass_dereg=%lu\n",
+            atomic_load_explicit(&g_zc_tid_calls, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_tid_hits, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_gen_invalid, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_snap_skipped, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_snap_refresh, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_pass_reg, memory_order_relaxed),
+            atomic_load_explicit(&g_zc_pass_dereg, memory_order_relaxed));
+    for (int which = 0; which < 2; which++) {
+        atomic_ulong *h = which ? zc_lat_dereg : zc_lat_reg;
+        unsigned long tot = 0;
+        for (int b = 0; b < ZC_LAT_BUCKETS; b++) tot += atomic_load_explicit(&h[b], memory_order_relaxed);
+        if (!tot) continue;
+        fprintf(stderr, "[ZC-LAT-%s] total=%lu buckets=", which ? "DEREG" : "REG", tot);
+        for (int b = 0; b < ZC_LAT_BUCKETS; b++) {
+            unsigned long c = atomic_load_explicit(&h[b], memory_order_relaxed);
+            if (c) fprintf(stderr, "%d:%lu ", b, c);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+/* identity cache: per-thread (no sharing), validated by pid + binding seqlock epoch */
+static uint32_t get_current_tenant_id(void) {
+    static __thread pid_t zc_pid;
+    static __thread unsigned long zc_epoch;
+    static __thread uint32_t zc_tid;
+    static __thread int zc_ok;
+    if (zc_fastpath_enabled()) {
+        pid_t pid = getpid();
+        if (zc_ok && pid == zc_pid) {
+            unsigned long ep = mtrdma_binding_client_epoch();
+            if (ep == zc_epoch && !(ep & 1UL)) {
+                if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_tid_hits, 1, memory_order_relaxed);
+                return zc_tid;
+            }
+            if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_gen_invalid, 1, memory_order_relaxed);
+        }
+        if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_tid_calls, 1, memory_order_relaxed);
+        unsigned long e1 = mtrdma_binding_client_epoch();
+        if (e1 & 1UL) return get_current_tenant_id_impl(); /* writer active: resolve uncached */
+        uint32_t t = get_current_tenant_id_impl();
+        unsigned long e2 = mtrdma_binding_client_epoch();
+        /* Never cache a zero tenant id: a transient registration miss must
+         * keep resolving against the daemon on every call, not stick. */
+        if (t != 0 && e1 == e2 && !(e2 & 1UL)) { zc_pid = pid; zc_tid = t; zc_epoch = e2; zc_ok = 1; }
+        return t;
+    }
+    if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_tid_calls, 1, memory_order_relaxed);
+    return get_current_tenant_id_impl();
+}
+
+static void update_current_process_resource_snapshot(void) {
+    if (zc_fastpath_enabled()) {
+        static __thread struct timespec zc_last;
+        static __thread int zc_have;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (zc_have &&
+            (now.tv_sec - zc_last.tv_sec) * 1000 + (now.tv_nsec - zc_last.tv_nsec) / 1000000 < 20) {
+            if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_snap_skipped, 1, memory_order_relaxed);
+            return;
+        }
+        zc_last = now; zc_have = 1;
+        if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_snap_refresh, 1, memory_order_relaxed);
+    }
+    update_current_process_resource_snapshot_impl();
+}
+/* ===== [ZC-FASTPATH v3] end ============================================ */
+
+static uint32_t get_current_tenant_id_impl(void) {
     if (!tenant_initialized) {
         return 0;
     }
 
-    pid_t pid = getpid();
+    /* Never trust RDMA_TENANT_ID: the daemon derives identity from kernel
+     * credentials, cgroup membership and /proc start_time. */
+    uint32_t bound_id = 0;
+    if (mtrdma_binding_current_identity(&bound_id, NULL, NULL) == 0)
+        return bound_id;
+    return 0;
+}
 
-    /* 检测fork：如果PID变化但pthread_once没重新执行，
-     * 尝试从RDMA_TENANT_ID环境变量绑定当前PID到租户 */
-    if (pid != cached_pid) {
-        const char *tenant_env = getenv("RDMA_TENANT_ID");
-        if (tenant_env) {
-            uint32_t tenant_id = atoi(tenant_env);
-            if (tenant_id > 0) {
-                if (tenant_bind_process(pid, tenant_id) == 0) {
-                    DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] Post-fork: process %d bound to tenant %u\n", pid, tenant_id);
-                }
-            }
-        }
-        cached_pid = pid;
+/* Process-local in-flight state, protected by resource_mutex. */
+static uint32_t g_mr_inflight_count = 0;
+static uint64_t g_mr_inflight_bytes = 0;
+static uint32_t g_qp_inflight_count = 0;
+/* MR counters are independent of QP/CQ/PD counters.  Atomics avoid putting
+ * every MR provider call through the process-wide resource mutex. */
+static atomic_uint g_fast_mr_count = 0;
+static atomic_ulong g_fast_mr_bytes = 0;
+static atomic_uint g_fast_mr_inflight = 0;
+static atomic_ulong g_fast_mr_inflight_bytes = 0;
+static void fast_mr_add_count(long delta) {
+    if (delta > 0) atomic_fetch_add_explicit(&g_fast_mr_count, 1, memory_order_relaxed);
+    else {
+        uint32_t old = atomic_load_explicit(&g_fast_mr_count, memory_order_relaxed);
+        while (old && !atomic_compare_exchange_weak_explicit(&g_fast_mr_count, &old, old - 1,
+                memory_order_relaxed, memory_order_relaxed)) {}
     }
-
-    uint32_t tenant_id = 0;
-    if (tenant_get_process_tenant(pid, &tenant_id) != 0) {
-        return 0;
+}
+static void fast_mr_add_bytes(uint64_t length, bool add) {
+    if (add) atomic_fetch_add_explicit(&g_fast_mr_bytes, length, memory_order_relaxed);
+    else {
+        uint64_t old = atomic_load_explicit(&g_fast_mr_bytes, memory_order_relaxed);
+        while (old && !atomic_compare_exchange_weak_explicit(&g_fast_mr_bytes, &old,
+                old >= length ? old - length : 0, memory_order_relaxed, memory_order_relaxed)) {}
     }
+}
+static void fast_mr_add_inflight(uint64_t length, bool add) {
+    if (add) {
+        atomic_fetch_add_explicit(&g_fast_mr_inflight, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_fast_mr_inflight_bytes, length, memory_order_relaxed);
+    } else {
+        uint32_t old = atomic_load_explicit(&g_fast_mr_inflight, memory_order_relaxed);
+        while (old && !atomic_compare_exchange_weak_explicit(&g_fast_mr_inflight, &old, old - 1,
+                memory_order_relaxed, memory_order_relaxed)) {}
+        uint64_t oldb = atomic_load_explicit(&g_fast_mr_inflight_bytes, memory_order_relaxed);
+        while (oldb && !atomic_compare_exchange_weak_explicit(&g_fast_mr_inflight_bytes, &oldb,
+                oldb >= length ? oldb - length : 0, memory_order_relaxed, memory_order_relaxed)) {}
+    }
+}
 
-    return tenant_id;
+/* Diagnostic builds only: emulate failures without changing the provider. */
+static int lifecycle_fault(const char *point) {
+#ifdef MTRDMA_FAULT_INJECTION
+    const char *p = getenv("MTRDMA_FAULTS");
+    size_t n = strlen(point);
+    while (p && *p) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == n && !memcmp(p, point, n)) { errno = EIO; return 1; }
+        p = end ? end + 1 : NULL;
+    }
+#else
+    (void)point;
+#endif
+    return 0;
+}
+
+static void lifecycle_stop(const char *point) {
+    if (lifecycle_fault(point)) {
+        fprintf(stderr, "[LIFECYCLE_FAULT] pid=%ld stopped=%s\n", (long)getpid(), point);
+        fflush(stderr);
+        raise(SIGSTOP);
+    }
+}
+
+static int lifecycle_destroy_qp(struct ibv_qp *qp, int cleanup) {
+    if (lifecycle_fault(cleanup ? "qp_cleanup" : "qp_destroy")) {
+        errno = EBUSY;
+        return EBUSY;
+    }
+    return real_ibv_destroy_qp(qp);
+}
+
+static int lifecycle_dereg_mr(struct ibv_mr *mr, int cleanup) {
+    if (lifecycle_fault(cleanup ? "mr_cleanup" : "mr_destroy")) {
+        errno = EBUSY;
+        return EBUSY;
+    }
+    return real_ibv_dereg_mr(mr);
+}
+
+/* Test-only controlled window: the tenant QP charge exists, but the provider
+ * has not yet created a kernel object. Never enable this in production. */
+static void test_qp_pre_provider_delay(void) {
+#ifdef MTRDMA_FAULT_INJECTION
+    const char *delay_text = getenv("MTRDMA_TEST_QP_PRE_PROVIDER_DELAY_MS");
+    if (!delay_text || !delay_text[0]) return;
+    char *delay_end = NULL;
+    unsigned long delay_ms = strtoul(delay_text, &delay_end, 10);
+    if (delay_end && *delay_end == '\0' && delay_ms > 0 && delay_ms <= 10000)
+        usleep((useconds_t)delay_ms * 1000U);
+#endif
+}
+
+static void update_current_process_resource_snapshot_impl(void) {
+    uint32_t tenant_id;
+    pid_t pid;
+    uint64_t start_time;
+    resource_usage_t usage = {0};
+    int identity_result = mtrdma_binding_current_identity(&tenant_id, &pid, &start_time);
+    if (getenv("MTRDMA_GC_DIAG"))
+        fprintf(stderr, "[PROC_TRACK] identity_result=%d pid=%ld tenant=%u start=%llu\n",
+                identity_result, identity_result == 0 ? (long)pid : (long)getpid(),
+                identity_result == 0 ? tenant_id : 0,
+                (unsigned long long)(identity_result == 0 ? start_time : 0));
+    if (identity_result != 0)
+        return;
+    /* Never block an admission/provider call on a process-local snapshot
+     * refresh: if another thread holds resource_mutex, skip this refresh and
+     * let the next operation (or the 20 ms fastpath window) publish it. */
+    if (pthread_mutex_trylock(&g_intercept_state.resource_mutex) != 0) {
+        if (getenv("MTRDMA_GC_DIAG"))
+            fprintf(stderr, "[PROC_TRACK] skip snapshot busy pid=%ld tenant=%u\n",
+                    (long)pid, tenant_id);
+        return;
+    }
+    usage.qp_count = g_intercept_state.qp_count;
+    usage.mr_count = (int)atomic_load_explicit(&g_fast_mr_count, memory_order_relaxed);
+    usage.memory_used = atomic_load_explicit(&g_fast_mr_bytes, memory_order_relaxed);
+    usage.mr_inflight_count = atomic_load_explicit(&g_fast_mr_inflight, memory_order_relaxed);
+    usage.mr_inflight_bytes = atomic_load_explicit(&g_fast_mr_inflight_bytes, memory_order_relaxed);
+    usage.qp_inflight_count = g_qp_inflight_count;
+    pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+    int update_result = shm_update_process_resources_identity(pid, start_time, &usage);
+    if (getenv("MTRDMA_GC_DIAG"))
+        fprintf(stderr, "[PROC_TRACK] update_result=%d pid=%ld start=%llu qp=%d qp_inflight=%u mr=%d bytes=%llu inflight=%u inflight_bytes=%llu\n",
+                update_result, (long)pid, (unsigned long long)start_time,
+                usage.qp_count, usage.qp_inflight_count,
+                usage.mr_count, (unsigned long long)usage.memory_used,
+                usage.mr_inflight_count, (unsigned long long)usage.mr_inflight_bytes);
+    if (update_result != 0)
+        DEBUG_FPRINTF(stderr,
+                      "[RDMA_HOOKS_TENANT] process resource snapshot failed pid=%ld tenant=%u\n",
+                      (long)pid, tenant_id);
 }
 
 /* 初始化函数指针 */
@@ -242,6 +696,7 @@ static void init_function_pointers(void) {
     real_ibv_dealloc_pd = (ibv_dealloc_pd_fn)dlsym(libibverbs, "ibv_dealloc_pd");
     real_ibv_dereg_mr = (ibv_dereg_mr_fn)dlsym(libibverbs, "ibv_dereg_mr");
     real_ibv_reg_mr = (ibv_reg_mr_fn)dlsym(libibverbs, "ibv_reg_mr");
+    real_ibv_reg_mr_iova2 = (ibv_reg_mr_iova2_fn)dlsym(libibverbs, "ibv_reg_mr_iova2");
     
     real_ibv_open_device = (ibv_open_device_fn)dlsym(libibverbs, "ibv_open_device");
     if (!real_ibv_open_device) {
@@ -269,18 +724,9 @@ static void init_function_pointers(void) {
         tenant_initialized = 0;
     }
     
-    /* 绑定当前进程到租户（如果设置了环境变量） */
-    const char *tenant_env = getenv("RDMA_TENANT_ID");
-    if (tenant_env && tenant_initialized) {
-        uint32_t tenant_id = atoi(tenant_env);
-        if (tenant_id > 0) {
-            pid_t pid = getpid();
-            tenant_bind_process(pid, tenant_id);
-            DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] Process %d bound to tenant %u\n", pid, tenant_id);
-        }
-    }
+    if (mtrdma_binding_client_init() < 0 || mtrdma_binding_register_current() < 0)
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] identity registration failed; operations fail closed\n");
     
-    cached_pid = getpid();
 }
 
 /* 更新租户资源计数 */
@@ -288,109 +734,50 @@ static void update_tenant_resource_count(uint32_t tenant_id, int resource_type, 
     if (tenant_id == 0 || !tenant_initialized) {
         return;
     }
-    
-    tenant_resource_usage_t usage;
-    if (tenant_get_resource_usage(tenant_id, &usage) != 0) {
-        return;
-    }
-    
-    switch (resource_type) {
-        case 0: // QP
-            usage.qp_count += delta;
-            if (usage.qp_count < 0) usage.qp_count = 0;
-            if (delta > 0) usage.total_qp_creates++;
-            else if (delta < 0) usage.total_qp_destroys++;
-            break;
-        case 1: // MR
-            usage.mr_count += delta;
-            if (delta > 0) usage.total_mr_regs++;
-            else if (delta < 0) usage.total_mr_deregs++;
-            break;
-        case 3: // CQ
-            usage.cq_count += delta;
-            break;
-        case 4: // PD
-            usage.pd_count += delta;
-            break;
-    }
-    
-    tenant_update_resource_usage(tenant_id, &usage);
+    tenant_adjust_resource_count(tenant_id, resource_type, delta);
 }
 
 /* 检查并原子分配QP（检查+递增在同一锁内完成） */
 static bool check_tenant_qp_limit(uint32_t tenant_id) {
-    /* E6 强制模式: fail-closed + fork 懒重绑。
-     * - tenant_id==0 且无 RDMA_TENANT_ID: 拒绝 (fail-closed, 覆盖"机制内必受配额");
-     * - tenant_id==0 但继承了 RDMA_TENANT_ID (fork 自设 env 的父进程):
-     *   就地懒重绑 (shm init + bind) 后放行 —— 修复 fork 继承库状态导致绑定失效的问题。 */
-    { static int mandatory = -1;
-      if (mandatory == -1) mandatory = (getenv("RDMA_INTERCEPT_MANDATORY") != NULL) ? 1 : 0;
-      if (mandatory && tenant_id == 0) {
-        const char *env_tid = getenv("RDMA_TENANT_ID");
-        if (env_tid && tenant_shm_init() == 0) {
-          uint32_t e = (uint32_t)strtoul(env_tid, NULL, 10);
-          if (e != 0 && tenant_bind_process(getpid(), e) == 0) {
-            tenant_id = e;
-            tenant_initialized = 1;
-          }
-        }
-      }
-      if (mandatory && (tenant_id == 0 || !tenant_initialized)) {
-        fprintf(stderr, "[RDMA_HOOKS_TENANT] mandatory mode: no tenant binding, QP creation denied (pid=%d)\n", getpid());
-        return false;
-      }
-    }
-
     if (tenant_id == 0 || !tenant_initialized) {
+        if (mtrdma_binding_mode_enabled()) {
+            errno = EPERM;
+            return false;
+        }
         return true; // 默认租户，不限制
     }
 
     return tenant_try_allocate_qp(tenant_id);
 }
 
-/* 检查MR创建是否符合租户资源限制 */
-// check_tenant_mr_limit函数已内联到调用处
+/* Atomically reserve both the MR slot and its bytes before entering the provider. */
 static inline bool check_tenant_mr_limit_inline(uint32_t tenant_id, size_t length) {
     DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] DEBUG MR: tenant_id=%u, tenant_initialized=%d\n",
             tenant_id, tenant_initialized);
-    
+
     if (tenant_id == 0 || !tenant_initialized) {
+        if (mtrdma_binding_mode_enabled()) {
+            errno = EPERM;
+            return false;
+        }
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] DEBUG MR: allowing (default tenant or not initialized)\n");
-        return true; // 默认租户，不限制
+        return true;
     }
-    
-    // 直接从租户共享内存获取配额和使用情况
-    tenant_info_t info;
-    if (tenant_get_info(tenant_id, &info) != 0) {
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] DEBUG MR: tenant_get_info failed\n");
-        return false;
-    }
-    
-    DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] DEBUG MR: tenant %u MR usage=%d/%d\n",
-            tenant_id, info.usage.mr_count, info.quota.max_mr_per_tenant);
-    
-    // 检查MR数量限制
-    if ((uint32_t)info.usage.mr_count >= info.quota.max_mr_per_tenant) {
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] 租户%d MR配额已用完 (%d/%d)\n", 
-                tenant_id, info.usage.mr_count, info.quota.max_mr_per_tenant);
-        return false;
-    }
-    
-    // 检查内存限制 (如果配额为0则跳过)
-    if (info.quota.max_memory_per_tenant > 0 && 
-        info.usage.memory_used + length > info.quota.max_memory_per_tenant) {
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] 租户%d 内存配额不足 (%llu/%llu)\n", 
-                tenant_id, (unsigned long long)info.usage.memory_used, 
-                (unsigned long long)info.quota.max_memory_per_tenant);
-        return false;
-    }
-    
-    return true;
+
+    return tenant_try_allocate_mr(tenant_id, (uint64_t)length);
 }
 
 /* 检查QP创建是否符合资源限制（无副作用：不修改任何计数） */
 static bool check_qp_creation_restrictions(struct ibv_pd *pd, struct ibv_qp_init_attr *qp_init_attr) {
     (void)pd;
+
+    /* Enforce WQE depth on the tenant path as well as the generic path. */
+    if (qp_init_attr->cap.max_send_wr > g_intercept_state.config.max_send_wr_limit ||
+        qp_init_attr->cap.max_recv_wr > g_intercept_state.config.max_recv_wr_limit) {
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: WR depth exceeds configured limit\n");
+        errno = EPERM;
+        return false;
+    }
     
     DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] DEBUG: enable_qp_control=%d, enable_intercept=%d\n", 
             g_intercept_state.config.enable_qp_control, g_intercept_state.config.enable_intercept);
@@ -424,31 +811,17 @@ static bool check_qp_creation_restrictions(struct ibv_pd *pd, struct ibv_qp_init
             break;
     }
     
-    /* 获取进程资源使用情况 */
-    resource_usage_t proc_usage;
-    int pid = getpid();
-    int collector_err = get_process_resources_via_shared_memory(pid, &proc_usage);
-    
-    if (collector_err == 0) {
-        uint32_t effective_qp_count = (uint32_t)proc_usage.qp_count;
-        if ((effective_qp_count + 1) > g_intercept_state.config.max_qp_per_process) {
-            DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: per-process limit\n");
-            return false;
-        }
-    }
-    
-    /* 检查WR(WQE深度)限制 — 移植自 rdma_hooks.c 非租户路径, 补齐租户路径缺失的执行 */
-    if (qp_init_attr->cap.max_send_wr > g_intercept_state.config.max_send_wr_limit) {
-        fprintf(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: send WR limit (%d) exceeded (requested %d)\n",
-                g_intercept_state.config.max_send_wr_limit, qp_init_attr->cap.max_send_wr);
+    /* Process-local counter: never read the shared process snapshot on the
+     * admission path. */
+    pthread_mutex_lock(&g_intercept_state.resource_mutex);
+    uint32_t effective_qp_count =
+        g_intercept_state.qp_count > 0 ? (uint32_t)g_intercept_state.qp_count : 0;
+    pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+    if ((effective_qp_count + 1) > g_intercept_state.config.max_qp_per_process) {
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: per-process limit\n");
         return false;
     }
-    if (qp_init_attr->cap.max_recv_wr > g_intercept_state.config.max_recv_wr_limit) {
-        fprintf(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: recv WR limit (%d) exceeded (requested %d)\n",
-                g_intercept_state.config.max_recv_wr_limit, qp_init_attr->cap.max_recv_wr);
-        return false;
-    }
-
+    
     /* 检查全局限制 */
     resource_usage_t global_usage;
     int global_err = get_global_resources_via_shared_memory(&global_usage);
@@ -460,6 +833,117 @@ static bool check_qp_creation_restrictions(struct ibv_pd *pd, struct ibv_qp_init
     }
     
     return true;
+}
+
+static pthread_mutex_t g_bundle_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_bundle_state = 0; /* 0=uninit, 1=active, -1=disabled, -2=denied */
+static tenant_bundle_req_t g_bundle_credit = {0};
+
+static int enforce_cq_pd_enabled(void) {
+    const char *v = getenv("MTRDMA_ENFORCE_CQ_PD");
+    return v && strcmp(v, "1") == 0;
+}
+
+/* Returns: 1=consumed from bundle credit, 0=no bundle / credit exhausted, -1=bundle denied */
+static int bundle_check_and_consume(uint32_t tenant_id, int kind, uint64_t bytes) {
+    if (tenant_id == 0 || !tenant_initialized) return 0;
+    pthread_mutex_lock(&g_bundle_lock);
+    if (g_bundle_state == 0) {
+        const char *spec = getenv("MTRDMA_BUNDLE_INIT");
+        if (!spec || !spec[0]) {
+            g_bundle_state = -1;
+        } else {
+            tenant_bundle_req_t req = {0};
+            if (sscanf(spec, "qp=%u,cq=%u,mr=%u,pd=%u,mem=%llu",
+                       &req.qp, &req.cq, &req.mr, &req.pd,
+                       (unsigned long long *)&req.mem_bytes) == 5 ||
+                sscanf(spec, "%u,%u,%u,%u,%llu",
+                       &req.qp, &req.cq, &req.mr, &req.pd,
+                       (unsigned long long *)&req.mem_bytes) == 5) {
+                if (tenant_try_allocate_bundle(tenant_id, &req)) {
+                    g_bundle_credit = req;
+                    g_bundle_state = 1;
+                    fprintf(stderr, "[BUNDLE] reserved tenant=%u qp=%u cq=%u mr=%u pd=%u mem=%llu\n",
+                            tenant_id, req.qp, req.cq, req.mr, req.pd,
+                            (unsigned long long)req.mem_bytes);
+                } else {
+                    g_bundle_state = -2;
+                    fprintf(stderr, "[BUNDLE] denied tenant=%u qp=%u cq=%u mr=%u pd=%u mem=%llu\n",
+                            tenant_id, req.qp, req.cq, req.mr, req.pd,
+                            (unsigned long long)req.mem_bytes);
+                }
+            } else {
+                g_bundle_state = -1;
+            }
+        }
+    }
+    if (g_bundle_state == -2) {
+        pthread_mutex_unlock(&g_bundle_lock);
+        return -1;
+    }
+    int consumed = 0;
+    if (g_bundle_state == 1) {
+        if (kind == 0 && g_bundle_credit.qp > 0) {
+            g_bundle_credit.qp--;
+            consumed = 1;
+        } else if (kind == 1 && g_bundle_credit.mr > 0 && g_bundle_credit.mem_bytes >= bytes) {
+            g_bundle_credit.mr--;
+            g_bundle_credit.mem_bytes -= bytes;
+            consumed = 1;
+        } else if (kind == 3 && g_bundle_credit.cq > 0) {
+            g_bundle_credit.cq--;
+            consumed = 1;
+        } else if (kind == 4 && g_bundle_credit.pd > 0) {
+            g_bundle_credit.pd--;
+            consumed = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_bundle_lock);
+    return consumed;
+}
+
+/* Complete or release a QP reservation after the provider returns. The total
+ * charge is installed before this function; only the in-flight portion changes
+ * on success. A commit failure destroys the provider object before rollback. */
+static struct ibv_qp *finish_reserved_qp(struct ibv_qp *qp, uint32_t tenant_id,
+                                         int provider_errno) {
+    if (qp && (lifecycle_fault("qp_commit") || tenant_commit_qp_allocation(tenant_id) != 0)) {
+        int commit_errno = errno;
+        int cleanup_rc = lifecycle_destroy_qp(qp, 1);
+        if (cleanup_rc != 0) {
+            /* The object still exists. Keep its reservation until confirmed
+             * process/kernel reclaim; returning NULL must never free quota. */
+            fprintf(stderr, "[LIFECYCLE] qp_commit_cleanup_failed pid=%ld rc=%d action=retain_charge\n",
+                    (long)getpid(), cleanup_rc);
+            update_current_process_resource_snapshot();
+            errno = commit_errno ? commit_errno : EIO;
+            return NULL;
+        }
+        tenant_rollback_qp_allocation(tenant_id);
+        pthread_mutex_lock(&g_intercept_state.resource_mutex);
+        if (g_intercept_state.qp_count > 0) g_intercept_state.qp_count--;
+        if (g_qp_inflight_count > 0) g_qp_inflight_count--;
+        pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+        update_current_process_resource_snapshot();
+        errno = commit_errno ? commit_errno : EIO;
+        return NULL;
+    }
+    if (qp) {
+        pthread_mutex_lock(&g_intercept_state.resource_mutex);
+        if (g_qp_inflight_count > 0) g_qp_inflight_count--;
+        pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+        update_current_process_resource_snapshot();
+        return qp;
+    }
+
+    tenant_rollback_qp_allocation(tenant_id);
+    pthread_mutex_lock(&g_intercept_state.resource_mutex);
+    if (g_intercept_state.qp_count > 0) g_intercept_state.qp_count--;
+    if (g_qp_inflight_count > 0) g_qp_inflight_count--;
+    pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+    update_current_process_resource_snapshot();
+    errno = provider_errno;
+    return NULL;
 }
 
 /* 被拦截的ibv_create_qp函数 */
@@ -480,25 +964,34 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *qp_init
         return NULL;
     }
 
-    bool tenant_ok = true;
     uint32_t tenant_id = get_current_tenant_id();
 
-    /* 第二步：原子检查租户QP配额并预留计数（这是唯一有副作用且会修改计数的操作）
-     * 放在最后执行，确保前面所有检查通过后才预留配额，避免回滚 */
+    /* Reserve the tenant charge before entering the provider. */
     if (tenant_id != 0 && tenant_initialized) {
-        if (!check_tenant_qp_limit(tenant_id)) {
+        int brc = bundle_check_and_consume(tenant_id, 0, 0);
+        if (brc < 0) {
+            errno = EAGAIN;
+            return NULL;
+        }
+        if (brc == 0 && !check_tenant_qp_limit(tenant_id)) {
             DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: tenant %u QP limit reached\n", tenant_id);
             errno = EPERM;
             return NULL;
         }
+        qp_trace_event("QP_RESERVED", NULL, tenant_id, 1,
+                       qp_trace_count(tenant_id));
     } else {
-        tenant_ok = false;
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: process has no registered tenant identity\n");
+        errno = EPERM;
+        return NULL;
     }
 
-    /* 第三阶段：在调用真实函数前，限制 WR 深度（WQE Cache 攻击防御第一阶段）
-     * 将 max_recv_wr 和 max_send_wr 裁剪到配置上限，
-     * 防止单个 QP 申请过大的 WQE 缓存挤占 NIC 片上空间
-     * 注意：仅当限制值 > 0 时才进行裁剪，0 表示不限制 */
+    lifecycle_stop("qp_after_reserve");
+    pthread_mutex_lock(&g_intercept_state.resource_mutex);
+    g_intercept_state.qp_count++;
+    g_qp_inflight_count++;
+    pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+
     if (g_intercept_state.config.enable_qp_control) {
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP attr before clip: max_send_wr=%u max_recv_wr=%u max_send_sge=%u max_recv_sge=%u\n",
                qp_init_attr->cap.max_send_wr,
@@ -507,68 +1000,36 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *qp_init
                qp_init_attr->cap.max_recv_sge);
         if (g_intercept_state.config.max_recv_wr_limit > 0 &&
             qp_init_attr->cap.max_recv_wr > g_intercept_state.config.max_recv_wr_limit) {
-            DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] Capping max_recv_wr: %u -> %u\n",
-                   qp_init_attr->cap.max_recv_wr, g_intercept_state.config.max_recv_wr_limit);
             qp_init_attr->cap.max_recv_wr = g_intercept_state.config.max_recv_wr_limit;
         }
         if (g_intercept_state.config.max_send_wr_limit > 0 &&
             qp_init_attr->cap.max_send_wr > g_intercept_state.config.max_send_wr_limit) {
-            DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] Capping max_send_wr: %u -> %u\n",
-                   qp_init_attr->cap.max_send_wr, g_intercept_state.config.max_send_wr_limit);
             qp_init_attr->cap.max_send_wr = g_intercept_state.config.max_send_wr_limit;
         }
     }
 
+    test_qp_pre_provider_delay();
     struct ibv_qp *qp = real_ibv_create_qp(pd, qp_init_attr);
-    
-    if (!qp) {
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] real_ibv_create_qp FAILED! errno=%d (%s)\n",
-               errno, strerror(errno));
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT]   qp_type=%d max_send_wr=%u max_recv_wr=%u max_send_sge=%u max_recv_sge=%u\n",
-               qp_init_attr->qp_type,
-               qp_init_attr->cap.max_send_wr,
-               qp_init_attr->cap.max_recv_wr,
-               qp_init_attr->cap.max_send_sge,
-               qp_init_attr->cap.max_recv_sge);
-    }
-    
-    if (qp) {
-        pthread_mutex_lock(&g_intercept_state.resource_mutex);
-        g_intercept_state.qp_count++;
-        pthread_mutex_unlock(&g_intercept_state.resource_mutex);
-        
-        /* 更新共享内存 */
-        resource_usage_t new_usage;
-        int pid = getpid();
-        new_usage.qp_count = g_intercept_state.qp_count;
-        new_usage.mr_count = g_intercept_state.mr_count;
-        new_usage.memory_used = g_intercept_state.memory_used;
-        shm_update_process_resources(pid, &new_usage);
-        
-        /* 注意：租户QP计数已在check_tenant_qp_limit中原子递增，无需再次更新 */
-        
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP created: %p\n", qp);
-    } else if (tenant_ok) {
-        /* real_ibv_create_qp 失败，回滚预分配的QP计数 */
-        tenant_resource_usage_t usage;
-        if (tenant_get_resource_usage(tenant_id, &usage) == 0) {
-            if (usage.qp_count > 0) {
-                usage.qp_count--;
-            }
-            if (usage.total_qp_creates > 0) {
-                usage.total_qp_creates--;
-            }
-            tenant_update_resource_usage(tenant_id, &usage);
-        }
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation failed, rolled back tenant %u count\n", tenant_id);
-    }
-
+    int provider_errno = errno;
+#ifdef MTRDMA_FAULT_INJECTION
+    if (qp) lifecycle_stop("qp_after_provider");
+#endif
+    qp = finish_reserved_qp(qp, tenant_id, provider_errno);
+    qp_trace_event(qp ? "QP_CREATE_OK" : "QP_CREATE_ROLLBACK", qp, tenant_id,
+                   qp ? 0 : -1, qp_trace_count(tenant_id));
     return qp;
 }
 
 /* 检查QP创建是否符合资源限制（扩展属性版本，用于ibv_create_qp_ex回调包装） */
 static bool check_qp_creation_restrictions_extended(struct ibv_qp_init_attr_ex *qp_init_attr_ex, struct ibv_pd *pd) {
     (void)pd;
+
+    if (qp_init_attr_ex->cap.max_send_wr > g_intercept_state.config.max_send_wr_limit ||
+        qp_init_attr_ex->cap.max_recv_wr > g_intercept_state.config.max_recv_wr_limit) {
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied: WR depth exceeds configured limit (extended)\n");
+        errno = EPERM;
+        return false;
+    }
 
     if (!g_intercept_state.config.enable_qp_control) {
         return true;
@@ -597,16 +1058,13 @@ static bool check_qp_creation_restrictions_extended(struct ibv_qp_init_attr_ex *
             break;
     }
 
-    resource_usage_t proc_usage;
-    int pid = getpid();
-    int collector_err = get_process_resources_via_shared_memory(pid, &proc_usage);
-
-    if (collector_err == 0) {
-        uint32_t effective_qp_count = (uint32_t)proc_usage.qp_count;
-        if ((effective_qp_count + 1) > g_intercept_state.config.max_qp_per_process) {
-            DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied (create_qp_ex callback): per-process limit\n");
-            return false;
-        }
+    pthread_mutex_lock(&g_intercept_state.resource_mutex);
+    uint32_t effective_qp_count =
+        g_intercept_state.qp_count > 0 ? (uint32_t)g_intercept_state.qp_count : 0;
+    pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+    if ((effective_qp_count + 1) > g_intercept_state.config.max_qp_per_process) {
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied (create_qp_ex callback): per-process limit\n");
+        return false;
     }
 
     resource_usage_t global_usage;
@@ -656,80 +1114,49 @@ static struct ibv_qp *create_qp_ex_wrapper(struct ibv_context *context,
         return NULL;
     }
 
-    bool tenant_ok = true;
     uint32_t tenant_id = get_current_tenant_id();
 
     if (tenant_id != 0 && tenant_initialized) {
-        if (!check_tenant_qp_limit(tenant_id)) {
+        int brc = bundle_check_and_consume(tenant_id, 0, 0);
+        if (brc < 0) {
+            errno = EAGAIN;
+            return NULL;
+        }
+        if (brc == 0 && !check_tenant_qp_limit(tenant_id)) {
             DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied (create_qp_ex callback): tenant %u QP limit reached\n", tenant_id);
             errno = EPERM;
             return NULL;
         }
     } else {
-        tenant_ok = false;
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP creation denied (create_qp_ex callback): process has no registered tenant identity\n");
+        errno = EPERM;
+        return NULL;
     }
 
+    lifecycle_stop("qp_after_reserve");
+    pthread_mutex_lock(&g_intercept_state.resource_mutex);
+    g_intercept_state.qp_count++;
+    g_qp_inflight_count++;
+    pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+
     if (g_intercept_state.config.enable_qp_control) {
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP callback attr before clip: max_send_wr=%u max_recv_wr=%u max_send_sge=%u max_recv_sge=%u\n",
-               qp_init_attr_ex->cap.max_send_wr,
-               qp_init_attr_ex->cap.max_recv_wr,
-               qp_init_attr_ex->cap.max_send_sge,
-               qp_init_attr_ex->cap.max_recv_sge);
         if (g_intercept_state.config.max_recv_wr_limit > 0 &&
             qp_init_attr_ex->cap.max_recv_wr > g_intercept_state.config.max_recv_wr_limit) {
-            DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] Capping max_recv_wr (callback): %u -> %u\n",
-                   qp_init_attr_ex->cap.max_recv_wr, g_intercept_state.config.max_recv_wr_limit);
             qp_init_attr_ex->cap.max_recv_wr = g_intercept_state.config.max_recv_wr_limit;
         }
         if (g_intercept_state.config.max_send_wr_limit > 0 &&
             qp_init_attr_ex->cap.max_send_wr > g_intercept_state.config.max_send_wr_limit) {
-            DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] Capping max_send_wr (callback): %u -> %u\n",
-                   qp_init_attr_ex->cap.max_send_wr, g_intercept_state.config.max_send_wr_limit);
             qp_init_attr_ex->cap.max_send_wr = g_intercept_state.config.max_send_wr_limit;
         }
     }
 
+    test_qp_pre_provider_delay();
     struct ibv_qp *qp = original(context, qp_init_attr_ex);
-
-    if (!qp) {
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] original create_qp_ex callback FAILED! errno=%d (%s)\n",
-               errno, strerror(errno));
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT]   qp_type=%d max_send_wr=%u max_recv_wr=%u max_send_sge=%u max_recv_sge=%u\n",
-               qp_init_attr_ex->qp_type,
-               qp_init_attr_ex->cap.max_send_wr,
-               qp_init_attr_ex->cap.max_recv_wr,
-               qp_init_attr_ex->cap.max_send_sge,
-               qp_init_attr_ex->cap.max_recv_sge);
-    }
-
-    if (qp) {
-        pthread_mutex_lock(&g_intercept_state.resource_mutex);
-        g_intercept_state.qp_count++;
-        pthread_mutex_unlock(&g_intercept_state.resource_mutex);
-
-        resource_usage_t new_usage;
-        int pid = getpid();
-        new_usage.qp_count = g_intercept_state.qp_count;
-        new_usage.mr_count = g_intercept_state.mr_count;
-        new_usage.memory_used = g_intercept_state.memory_used;
-        shm_update_process_resources(pid, &new_usage);
-
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP (callback) created: %p, total=%d\n", qp, g_intercept_state.qp_count);
-    } else if (tenant_ok) {
-        tenant_resource_usage_t usage;
-        if (tenant_get_resource_usage(tenant_id, &usage) == 0) {
-            if (usage.qp_count > 0) {
-                usage.qp_count--;
-            }
-            if (usage.total_qp_creates > 0) {
-                usage.total_qp_creates--;
-            }
-            tenant_update_resource_usage(tenant_id, &usage);
-        }
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP (callback) creation failed, rolled back tenant %u count\n", tenant_id);
-    }
-
-    return qp;
+    int provider_errno = errno;
+#ifdef MTRDMA_FAULT_INJECTION
+    if (qp) lifecycle_stop("qp_after_provider");
+#endif
+    return finish_reserved_qp(qp, tenant_id, provider_errno);
 }
 
 /* 被拦截的ibv_open_device函数 - 在打开设备后替换create_qp_ex回调 */
@@ -781,9 +1208,22 @@ int ibv_destroy_qp(struct ibv_qp *qp) {
         return -1;
     }
 
-    int result = real_ibv_destroy_qp(qp);
+    uint32_t tenant_id = get_current_tenant_id();
+    qp_trace_event("QP_DESTROY_BEGIN", qp, tenant_id, 0,
+                   qp_trace_count(tenant_id));
+    int destroy_reserved = 0;
+    if (tenant_id != 0 && tenant_initialized) {
+        destroy_reserved = (tenant_begin_destroy_qp(tenant_id) == 0);
+        if (!destroy_reserved)
+            fprintf(stderr, "[LIFECYCLE] qp_begin_destroy_failed pid=%ld tenant=%u\n",
+                    (long)getpid(), tenant_id);
+    }
+    int result = lifecycle_destroy_qp(qp, 0);
     
     if (result == 0) {
+#ifdef MTRDMA_FAULT_INJECTION
+        lifecycle_stop("qp_after_destroy_provider");
+#endif
         pthread_mutex_lock(&g_intercept_state.resource_mutex);
         if (g_intercept_state.qp_count > 0) {
             g_intercept_state.qp_count--;
@@ -791,62 +1231,207 @@ int ibv_destroy_qp(struct ibv_qp *qp) {
         pthread_mutex_unlock(&g_intercept_state.resource_mutex);
         
         /* 更新租户资源 */
-        update_tenant_resource_count(get_current_tenant_id(), 0, -1); // 0=QP
+        qp_trace_event("QP_DESTROY_PROVIDER_OK", qp, tenant_id, 0,
+                       qp_trace_count(tenant_id));
+#ifdef MTRDMA_ACCOUNTING_TRACE
+        g_trace_qp_handle = qp;
+        mtrdma_tenant_trace_handle = qp;
+#endif
+        if (destroy_reserved && tenant_finish_destroy_qp(tenant_id) != 0)
+            fprintf(stderr, "[LIFECYCLE] qp_finish_destroy_failed pid=%ld tenant=%u\n",
+                    (long)getpid(), tenant_id);
+#ifdef MTRDMA_ACCOUNTING_TRACE
+        g_trace_qp_handle = NULL;
+        mtrdma_tenant_trace_handle = NULL;
+#endif
+        update_current_process_resource_snapshot();
         
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] QP destroyed: %p\n", qp);
+    } else {
+        if (destroy_reserved) tenant_abort_destroy_qp(tenant_id);
+        qp_trace_event("QP_DESTROY_PROVIDER_FAIL", qp, tenant_id, 0,
+                       qp_trace_count(tenant_id));
     }
 
     return result;
 }
 
 /* 被拦截的ibv_reg_mr函数 - 使用不同名称避免宏冲突 */
-struct ibv_mr *__real_ibv_reg_mr_tenant(struct ibv_pd *pd, void *addr, size_t length, int access) {
+static struct ibv_mr *register_tenant_mr(struct ibv_pd *pd, void *addr, size_t length,
+                                         uint64_t iova, unsigned int access, bool use_iova2) {
     pthread_once(&hooks_init_once, init_function_pointers);
-    
-    if (!rdma_intercept_is_enabled() || !real_ibv_reg_mr) {
-        if (real_ibv_reg_mr) {
-            return real_ibv_reg_mr(pd, addr, length, access);
-        }
+    if (zc_pass_enabled()) { atomic_fetch_add_explicit(&g_zc_pass_reg, 1, memory_order_relaxed);
+        if (use_iova2) { if (real_ibv_reg_mr_iova2) return real_ibv_reg_mr_iova2(pd, addr, length, iova, access); }
+        else if (real_ibv_reg_mr) return real_ibv_reg_mr(pd, addr, length, access);
+        errno = ENOSYS; return NULL; }
+
+    if (use_iova2 ? !real_ibv_reg_mr_iova2 : !real_ibv_reg_mr) {
         errno = ENOSYS;
         return NULL;
     }
+    if (!rdma_intercept_is_enabled() || forwarding_mr_registration)
+        return use_iova2 ? real_ibv_reg_mr_iova2(pd, addr, length, iova, access)
+                         : real_ibv_reg_mr(pd, addr, length, (int)access);
 
     uint32_t tenant_id = get_current_tenant_id();
-    
-    /* 检查租户MR限制 */
-    if (!check_tenant_mr_limit_inline(tenant_id, length)) {
+    bool tenant_reserved = tenant_id != 0 && tenant_initialized;
+
+    if (tenant_reserved) {
+        pthread_once(&g_pace_once, zc_pace_init);
+        if ((g_coord_reg_bp && g_pace_slot_ptr && g_pace_interval_ns) || g_fair_admit || g_behavior_admit) {
+            tenant_shared_memory_t *shm = tenant_shm_get_ptr();
+            uint32_t tid = g_pace_tenant_id ? g_pace_tenant_id : tenant_id;
+            uint32_t cap = g_pace_mr_cap;
+            if (shm && tid < MAX_TENANTS) {
+                if (cap == 0) cap = __atomic_load_n(&shm->tenants[tid].quota.max_mr_per_tenant, __ATOMIC_RELAXED);
+                int cur = __atomic_load_n(&shm->tenants[tid].usage.mr_count, __ATOMIC_RELAXED);
+                if (cap > 0 && cur > 0 && (((uint64_t)cur * 100ull) / (uint64_t)cap) >= g_coord_soft_pct) {
+                    if (g_fair_admit) {
+                        uint32_t procs = __atomic_load_n(&shm->tenants[tid].process_count, __ATOMIC_RELAXED);
+                        if (procs < 1) procs = 1;
+                        uint32_t fair_cap = cap / procs;
+                        if (fair_cap < 1) fair_cap = 1;
+                        if (atomic_load_explicit(&g_fast_mr_count, memory_order_relaxed) >= fair_cap) {
+                            errno = EPERM;
+                            return NULL;
+                        }
+                    }
+                    if (g_behavior_admit && zc_ewma_get_rate() >= g_ewma_thresh_ops) {
+                        errno = EPERM;
+                        return NULL;
+                    }
+                    if (g_coord_reg_bp && g_pace_slot_ptr && g_pace_interval_ns) {
+                        pace_mr_op(false);
+                    }
+                }
+            }
+        }
+    }
+    int brc = bundle_check_and_consume(tenant_id, 1, (uint64_t)length);
+    if (brc < 0) {
+        errno = EAGAIN;
+        return NULL;
+    }
+    if (brc == 0 && !check_tenant_mr_limit_inline(tenant_id, length)) {
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] MR registration denied: tenant %u MR limit exceeded\n", tenant_id);
         errno = EPERM;
         return NULL;
     }
-    
-    /* 检查MR操作速率限制 */
+
     if (!check_mr_rate_limit()) {
+        if (tenant_reserved) tenant_rollback_mr_allocation(tenant_id, (uint64_t)length);
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] MR registration denied: tenant %u rate limit exceeded\n", tenant_id);
-        errno = EAGAIN;  /* 使用EAGAIN表示速率限制 */
+        errno = EAGAIN;
         return NULL;
     }
 
-    struct ibv_mr *mr = real_ibv_reg_mr(pd, addr, length, access);
-    
-    if (mr) {
-        pthread_mutex_lock(&g_intercept_state.resource_mutex);
-        g_intercept_state.mr_count++;
-        g_intercept_state.memory_used += length;
-        pthread_mutex_unlock(&g_intercept_state.resource_mutex);
-        
-        /* 更新租户资源 */
-        update_tenant_resource_count(tenant_id, 1, 1); // 1=MR
-        
-        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] MR registered: %p, length=%zu\n", mr, length);
+    if (tenant_reserved) {
+        lifecycle_stop("mr_after_reserve");
+        fast_mr_add_count(1);
+        fast_mr_add_bytes(length, true);
+        fast_mr_add_inflight(length, true);
     }
 
+    /* Test-only delay: keep the MR reservation observable before entering the
+     * provider so fault-injection tests can SIGKILL during the in-flight state. */
+#ifdef MTRDMA_FAULT_INJECTION
+    const char *delay_text = getenv("MTRDMA_TEST_MR_PRE_PROVIDER_DELAY_MS");
+    if (delay_text && delay_text[0]) {
+        char *delay_end = NULL;
+        errno = 0;
+        unsigned long delay_ms = strtoul(delay_text, &delay_end, 10);
+        if (errno == 0 && delay_end && *delay_end == '\0' &&
+            delay_ms > 0 && delay_ms <= 10000)
+            usleep((useconds_t)delay_ms * 1000U);
+    }
+#endif
+
+    pace_mr_op(false);
+
+    /* libibverbs may forward legacy registration through the iova2 symbol. */
+    forwarding_mr_registration = true;
+    struct ibv_mr *mr = use_iova2
+        ? real_ibv_reg_mr_iova2(pd, addr, length, iova, access)
+        : real_ibv_reg_mr(pd, addr, length, (int)access);
+    int provider_errno = errno;
+    forwarding_mr_registration = false;
+
+#ifdef MTRDMA_FAULT_INJECTION
+    /* Test-only window: provider object exists, ledger commit has not run.
+     * Fork here (not in the worker) so the child inherits the live MR and
+     * device descriptor; killing the creator must not release its charge. */
+    if (mr && getenv("MTRDMA_TEST_FORK_MR_AFTER_PROVIDER")) {
+        pid_t child = fork();
+        if (child == 0) {
+            for (;;) pause();
+        }
+        if (child > 0) {
+            fprintf(stderr, "MR_INHERITOR pid=%ld child=%ld\n", (long)getpid(), (long)child);
+            fflush(stderr);
+        }
+    }
+    lifecycle_stop("mr_after_provider");
+#endif
+
+    if (mr && tenant_reserved && (lifecycle_fault("mr_commit") || tenant_commit_mr_allocation(tenant_id, (uint64_t)length) != 0)) {
+        int commit_errno = errno;
+        int cleanup_rc = lifecycle_dereg_mr(mr, 1);
+        if (cleanup_rc != 0) {
+            fprintf(stderr, "[LIFECYCLE] mr_commit_cleanup_failed pid=%ld rc=%d action=retain_charge\n",
+                    (long)getpid(), cleanup_rc);
+            update_current_process_resource_snapshot();
+            errno = commit_errno ? commit_errno : EIO;
+            return NULL;
+        }
+        tenant_rollback_mr_allocation(tenant_id, (uint64_t)length);
+        fast_mr_add_count(-1);
+        fast_mr_add_bytes(length, false);
+        fast_mr_add_inflight(length, false);
+        update_current_process_resource_snapshot();
+        errno = commit_errno ? commit_errno : EIO;
+        return NULL;
+    }
+
+    if (mr) {
+        if (tenant_reserved) fast_mr_add_inflight(length, false);
+        else { fast_mr_add_count(1); fast_mr_add_bytes(length, true); }
+        update_current_process_resource_snapshot();
+        DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] MR registered: %p, length=%zu\n", mr, length);
+    } else if (tenant_reserved) {
+        tenant_rollback_mr_allocation(tenant_id, (uint64_t)length);
+        fast_mr_add_count(-1);
+        fast_mr_add_bytes(length, false);
+        fast_mr_add_inflight(length, false);
+        update_current_process_resource_snapshot();
+        errno = provider_errno;
+    }
+
+    if (mr) if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_reg_ok, 1, memory_order_relaxed);
+    else if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_reg_fail, 1, memory_order_relaxed);
     return mr;
+}
+
+struct ibv_mr *__real_ibv_reg_mr_tenant(struct ibv_pd *pd, void *addr, size_t length, int access) {
+    return register_tenant_mr(pd, addr, length, (uintptr_t)addr, (unsigned int)access, false);
+}
+
+struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t length,
+                               uint64_t iova, unsigned int access) {
+    if (zc_lat_enabled()) {
+        uint64_t zc_t0 = zc_now_ns();
+        struct ibv_mr *zr = register_tenant_mr(pd, addr, length, iova, access, true);
+        zc_lat_record(zc_lat_reg, zc_now_ns() - zc_t0);
+        return zr;
+    }
+    return register_tenant_mr(pd, addr, length, iova, access, true);
 }
 
 /* 被拦截的ibv_dereg_mr函数 - 使用不同名称避免宏冲突 */
 int __real_ibv_dereg_mr_tenant(struct ibv_mr *mr) {
     pthread_once(&hooks_init_once, init_function_pointers);
+    if (zc_pass_enabled()) { atomic_fetch_add_explicit(&g_zc_pass_dereg, 1, memory_order_relaxed);
+        if (real_ibv_dereg_mr) return real_ibv_dereg_mr(mr);
+        errno = ENOSYS; return -1; }
     
     if (!rdma_intercept_is_enabled() || !real_ibv_dereg_mr) {
         if (real_ibv_dereg_mr) {
@@ -863,23 +1448,38 @@ int __real_ibv_dereg_mr_tenant(struct ibv_mr *mr) {
         return -1;
     }
 
+    zc_ewma_on_dereg();
+    pace_mr_op(true);
     size_t mr_length = mr ? mr->length : 0;
-    int result = real_ibv_dereg_mr(mr);
+    uint32_t tenant_id = get_current_tenant_id();
+    int destroy_reserved = 0;
+    if (tenant_id != 0 && tenant_initialized) {
+        destroy_reserved = (tenant_begin_destroy_mr(tenant_id, (uint64_t)mr_length) == 0);
+        if (!destroy_reserved)
+            fprintf(stderr, "[LIFECYCLE] mr_begin_destroy_failed pid=%ld tenant=%u len=%zu\n",
+                    (long)getpid(), tenant_id, mr_length);
+    }
+    int result = lifecycle_dereg_mr(mr, 0);
+    if (result == 0) if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_dereg_ok, 1, memory_order_relaxed);
+    else if (zc_stats_enabled()) atomic_fetch_add_explicit(&g_zc_dereg_fail, 1, memory_order_relaxed);
     
     if (result == 0) {
-        pthread_mutex_lock(&g_intercept_state.resource_mutex);
-        if (g_intercept_state.mr_count > 0) {
-            g_intercept_state.mr_count--;
-        }
-        if (g_intercept_state.memory_used >= mr_length) {
-            g_intercept_state.memory_used -= mr_length;
-        }
-        pthread_mutex_unlock(&g_intercept_state.resource_mutex);
+#ifdef MTRDMA_FAULT_INJECTION
+        lifecycle_stop("mr_after_dereg_provider");
+#endif
+        fast_mr_add_count(-1);
+        fast_mr_add_bytes(mr_length, false);
         
         /* 更新租户资源 */
-        update_tenant_resource_count(get_current_tenant_id(), 1, -1); // 1=MR
+        if (destroy_reserved &&
+            tenant_finish_destroy_mr(tenant_id, (uint64_t)mr_length) != 0)
+            fprintf(stderr, "[LIFECYCLE] mr_finish_destroy_failed pid=%ld tenant=%u len=%zu\n",
+                    (long)getpid(), tenant_id, mr_length);
+        update_current_process_resource_snapshot();
         
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] MR deregistered: %p\n", mr);
+    } else if (destroy_reserved) {
+        tenant_abort_destroy_mr(tenant_id, (uint64_t)mr_length);
     }
 
     return result;
@@ -898,12 +1498,32 @@ struct ibv_cq *ibv_create_cq(struct ibv_context *context, int cqe, void *cq_cont
         return NULL;
     }
 
+    uint32_t tid = get_current_tenant_id();
+    int brc = bundle_check_and_consume(tid, 3, 0);
+    if (brc < 0) {
+        errno = EAGAIN;
+        return NULL;
+    }
+    int pre_cq = (brc == 1);
+    if (brc == 0 && tid != 0 && tenant_initialized) {
+        if (!tenant_try_allocate_cq(tid)) {
+            errno = EAGAIN;
+            return NULL;
+        }
+        pre_cq = 1;
+    }
+
     struct ibv_cq *cq = real_ibv_create_cq(context, cqe, cq_context, channel, comp_vector);
     
     if (cq) {
-        /* 更新租户资源 */
-        update_tenant_resource_count(get_current_tenant_id(), 3, 1); // 3=CQ
+        if (pre_cq) {
+            tenant_commit_cq_allocation(tid);
+        } else {
+            update_tenant_resource_count(tid, 3, 1); // 3=CQ
+        }
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] CQ created: %p\n", cq);
+    } else if (pre_cq) {
+        tenant_rollback_cq_allocation(tid);
     }
 
     return cq;
@@ -921,12 +1541,20 @@ int ibv_destroy_cq(struct ibv_cq *cq) {
         return -1;
     }
 
+    uint32_t tenant_id = get_current_tenant_id();
+    int destroy_reserved = 0;
+    if (tenant_id != 0 && tenant_initialized)
+        destroy_reserved = (tenant_begin_destroy_cq(tenant_id) == 0);
     int result = real_ibv_destroy_cq(cq);
     
     if (result == 0) {
         /* 更新租户资源 */
-        update_tenant_resource_count(get_current_tenant_id(), 3, -1); // 3=CQ
+        if (destroy_reserved && tenant_finish_destroy_cq(tenant_id) != 0)
+            fprintf(stderr, "[LIFECYCLE] cq_finish_destroy_failed pid=%ld tenant=%u\n",
+                    (long)getpid(), tenant_id);
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] CQ destroyed: %p\n", cq);
+    } else if (destroy_reserved) {
+        tenant_abort_destroy_cq(tenant_id);
     }
 
     return result;
@@ -944,12 +1572,32 @@ struct ibv_pd *ibv_alloc_pd(struct ibv_context *context) {
         return NULL;
     }
 
+    uint32_t tid = get_current_tenant_id();
+    int brc = bundle_check_and_consume(tid, 4, 0);
+    if (brc < 0) {
+        errno = EAGAIN;
+        return NULL;
+    }
+    int pre_pd = (brc == 1);
+    if (brc == 0 && tid != 0 && tenant_initialized) {
+        if (!tenant_try_allocate_pd(tid)) {
+            errno = EAGAIN;
+            return NULL;
+        }
+        pre_pd = 1;
+    }
+
     struct ibv_pd *pd = real_ibv_alloc_pd(context);
     
     if (pd) {
-        /* 更新租户资源 */
-        update_tenant_resource_count(get_current_tenant_id(), 4, 1); // 4=PD
+        if (pre_pd) {
+            tenant_commit_pd_allocation(tid);
+        } else {
+            update_tenant_resource_count(tid, 4, 1); // 4=PD
+        }
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] PD allocated: %p\n", pd);
+    } else if (pre_pd) {
+        tenant_rollback_pd_allocation(tid);
     }
 
     return pd;
@@ -967,12 +1615,20 @@ int ibv_dealloc_pd(struct ibv_pd *pd) {
         return -1;
     }
 
+    uint32_t tenant_id = get_current_tenant_id();
+    int destroy_reserved = 0;
+    if (tenant_id != 0 && tenant_initialized)
+        destroy_reserved = (tenant_begin_destroy_pd(tenant_id) == 0);
     int result = real_ibv_dealloc_pd(pd);
     
     if (result == 0) {
         /* 更新租户资源 */
-        update_tenant_resource_count(get_current_tenant_id(), 4, -1); // 4=PD
+        if (destroy_reserved && tenant_finish_destroy_pd(tenant_id) != 0)
+            fprintf(stderr, "[LIFECYCLE] pd_finish_destroy_failed pid=%ld tenant=%u\n",
+                    (long)getpid(), tenant_id);
         DEBUG_FPRINTF(stderr, "[RDMA_HOOKS_TENANT] PD deallocated: %p\n", pd);
+    } else if (destroy_reserved) {
+        tenant_abort_destroy_pd(tenant_id);
     }
 
     return result;
@@ -992,5 +1648,11 @@ struct ibv_mr *ibv_reg_mr(struct ibv_pd *pd, void *addr, size_t length, int acce
 #undef ibv_dereg_mr
 #endif
 int ibv_dereg_mr(struct ibv_mr *mr) {
+    if (zc_lat_enabled()) {
+        uint64_t zc_t0 = zc_now_ns();
+        int zr = __real_ibv_dereg_mr_tenant(mr);
+        zc_lat_record(zc_lat_dereg, zc_now_ns() - zc_t0);
+        return zr;
+    }
     return __real_ibv_dereg_mr_tenant(mr);
 }

@@ -43,7 +43,7 @@ int ebpf_enhanced_monitor_init(void) {
     }
     
     char obj_path[256];
-    snprintf(obj_path, sizeof(obj_path), "%s/%s", "/opt/mtrdma/build", EBPF_OBJ_FILE);
+    const char *ebpf_dir = getenv("MTRDMA_EBPF_DIR"); snprintf(obj_path, sizeof(obj_path), "%s/%s", ebpf_dir ? ebpf_dir : ".", EBPF_OBJ_FILE);
     
     // 检查eBPF对象文件是否存在
     if (access(obj_path, F_OK) != 0) {

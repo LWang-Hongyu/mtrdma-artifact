@@ -100,29 +100,6 @@ static int parse_max_global_qp(const char *value, intercept_config_t *config) {
     return 0;
 }
 
-/* MR操作速率限制配置解析 */
-static int parse_enable_mr_rate_limit(const char *value, intercept_config_t *config) {
-    return parse_bool(value, &config->enable_mr_rate_limit);
-}
-
-static int parse_max_mr_ops_per_sec(const char *value, intercept_config_t *config) {
-    long val = strtol(value, NULL, 10);
-    if (val < 0 || val > UINT32_MAX) {
-        return -1;
-    }
-    config->max_mr_ops_per_sec = (uint32_t)val;
-    return 0;
-}
-
-static int parse_mr_rate_limit_window_ms(const char *value, intercept_config_t *config) {
-    long val = strtol(value, NULL, 10);
-    if (val < 0 || val > UINT32_MAX) {
-        return -1;
-    }
-    config->mr_rate_limit_window_ms = (uint32_t)val;
-    return 0;
-}
-
 /* 配置表 */
 static config_entry_t config_table[] = {
     {"enable_intercept", NULL, (int (*)(const char *, intercept_config_t *))parse_enable_intercept},
@@ -140,11 +117,6 @@ static config_entry_t config_table[] = {
     {"allow_uc_qp", NULL, (int (*)(const char *, intercept_config_t *))parse_allow_uc_qp},
     {"allow_ud_qp", NULL, (int (*)(const char *, intercept_config_t *))parse_allow_ud_qp},
     {"max_global_qp", NULL, (int (*)(const char *, intercept_config_t *))parse_max_global_qp},
-    
-    /* MR操作速率限制配置项 */
-    {"enable_mr_rate_limit", NULL, (int (*)(const char *, intercept_config_t *))parse_enable_mr_rate_limit},
-    {"max_mr_ops_per_sec", NULL, (int (*)(const char *, intercept_config_t *))parse_max_mr_ops_per_sec},
-    {"mr_rate_limit_window_ms", NULL, (int (*)(const char *, intercept_config_t *))parse_mr_rate_limit_window_ms},
     
     {NULL, NULL, NULL}
 };
@@ -362,30 +334,6 @@ static void load_config_from_env(intercept_config_t *config) {
         unsigned long long val = strtoull(env_val, NULL, 10);
         if (val > 0) {
             config->max_memory_per_process = val;
-        }
-    }
-    
-    /* MR操作速率限制配置 */
-    env_val = getenv("RDMA_INTERCEPT_ENABLE_MR_RATE_LIMIT");
-    if (env_val) {
-        parse_bool(env_val, &config->enable_mr_rate_limit);
-    }
-    
-    /* 最大MR操作速率（每秒） */
-    env_val = getenv("RDMA_INTERCEPT_MAX_MR_OPS_PER_SEC");
-    if (env_val) {
-        long val = strtol(env_val, NULL, 10);
-        if (val >= 0 && val <= UINT32_MAX) {
-            config->max_mr_ops_per_sec = (uint32_t)val;
-        }
-    }
-    
-    /* MR速率限制窗口（毫秒） */
-    env_val = getenv("RDMA_INTERCEPT_MR_RATE_LIMIT_WINDOW_MS");
-    if (env_val) {
-        long val = strtol(env_val, NULL, 10);
-        if (val >= 0 && val <= UINT32_MAX) {
-            config->mr_rate_limit_window_ms = (uint32_t)val;
         }
     }
     

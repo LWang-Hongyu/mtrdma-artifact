@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 // 最大支持的租户数
-#define MAX_TENANTS 1024
+#define MAX_TENANTS 64
 #define MAX_QP_TYPES 4
 
 // QP类型枚举

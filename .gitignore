@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+build-*/
+*.o
+*.a
+*.so
+*.so.*
+*.out
+*.log
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Editor / OS
+.DS_Store
+*.swp
+*~

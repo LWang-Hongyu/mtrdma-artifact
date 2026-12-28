@@ -12,3 +12,8 @@ IBVERBS_1.1 {
     local:
         *;
 };
+
+IBVERBS_1.8 {
+    global:
+        ibv_reg_mr_iova2;
+} IBVERBS_1.1;

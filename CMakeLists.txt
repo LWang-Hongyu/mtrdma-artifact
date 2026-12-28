@@ -10,6 +10,11 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -fPIC -DNO_DEBUG")
 set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -g -O0 -DDEBUG")
 set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O2 -DNDEBUG")
 
+option(MTRDMA_FAULT_INJECTION "Enable test-only lifecycle fault windows" OFF)
+if(MTRDMA_FAULT_INJECTION)
+    add_compile_definitions(MTRDMA_FAULT_INJECTION=1)
+endif()
+
 # 链接选项 - 防止未定义符号导致的问题
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-undefined")
 
@@ -47,38 +52,6 @@ set(INTERCEPT_SOURCES
 
 
 
-
-# collector_server通信测试程序
-add_executable(test_collector_comm tests/test_collector_comm.c)
-target_link_libraries(test_collector_comm
-    ${CMAKE_THREAD_LIBS_INIT}
-)
-
-# eBPF拦截功能测试程序
-add_executable(test_intercept_ebpf tests/test_intercept_ebpf.c)
-target_link_libraries(test_intercept_ebpf
-    ibverbs
-    rdmacm
-    ${CMAKE_THREAD_LIBS_INIT}
-    dl
-)
-
-# 全局限制测试程序
-add_executable(test_global_limit tests/test_global_limit.c)
-target_link_libraries(test_global_limit
-    ibverbs
-    rdmacm
-    ${CMAKE_THREAD_LIBS_INIT}
-    dl
-)
-
-# 共享内存版本测试程序
-add_executable(test_shm_version tests/test_shm_version.c)
-target_link_libraries(test_shm_version
-    ibverbs
-    ${CMAKE_THREAD_LIBS_INIT}
-    rt
-)
 
 # 基于共享内存的数据收集服务
 add_executable(collector_server_shm src/collector_server_shm.c)
@@ -129,10 +102,12 @@ target_link_libraries(performance_optimizer
 )
 
 # ★ 动态策略管理守护进程（方案A）
-add_executable(tenant_manager_daemon src/tenant_manager_daemon.c)
+add_executable(tenant_manager_daemon
+    src/tenant_manager_daemon.c
+    src/rdma_reconcile.c
+)
 target_link_libraries(tenant_manager_daemon 
     tenant_shared_memory
-    json-c
     Threads::Threads
     rt
 )
@@ -140,7 +115,12 @@ target_link_libraries(tenant_manager_daemon
 # ★ 动态策略管理客户端（方案A）
 add_executable(tenant_manager_client src/tenant_manager_client.c)
 target_link_libraries(tenant_manager_client 
-    json-c
+    Threads::Threads
+    rt
+)
+
+add_executable(mtrdmactl src/tenant_manager_client.c)
+target_link_libraries(mtrdmactl
     Threads::Threads
     rt
 )
@@ -153,9 +133,27 @@ target_link_libraries(shared_memory
 )
 
 # 租户共享内存库
-add_library(tenant_shared_memory STATIC src/shm/shared_memory_tenant.c)
+add_library(tenant_shared_memory STATIC
+    src/shm/shared_memory_tenant.c
+    src/mtrdma_binding.c
+)
 target_link_libraries(tenant_shared_memory 
     shared_memory
+    Threads::Threads
+    rt
+)
+
+add_executable(tenant_manager src/tenant_manager.c)
+target_link_libraries(tenant_manager
+    tenant_shared_memory
+    dynamic_policy_manager
+    Threads::Threads
+    rt
+)
+
+add_executable(mtrdma_binding_probe src/mtrdma_binding_probe.c)
+target_link_libraries(mtrdma_binding_probe
+    tenant_shared_memory
     Threads::Threads
     rt
 )
@@ -208,3 +206,6 @@ install(PROGRAMS
     scripts/run_with_intercept.sh
     DESTINATION bin
 )
+
+add_library(dlsym_hook SHARED src/dlsym_hook_v4.c)
+target_link_libraries(dlsym_hook dl)
